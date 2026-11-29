@@ -30,6 +30,17 @@
         .tabs button { padding: 8px 16px; border: 1px solid rgba(255, 255, 255, 0.2); background: transparent; border-radius: 8px; cursor: pointer; font-size: 14px; flex-shrink: 0; color: #cbd5e1; transition: all 0.3s; }
         .tabs button.on { background: #3b82f6; color: #fff; border-color: #3b82f6; }
 
+        .subtabs { display: flex; gap: 8px; margin-bottom: 12px; border-bottom: 1px solid rgba(255,255,255,0.12); padding-bottom: 8px; }
+        .subtabs button { padding: 7px 14px; border: 1px solid rgba(255,255,255,0.2); background: transparent; border-radius: 8px; cursor: pointer; font-size: 13px; color: #cbd5e1; }
+        .subtabs button.on { background: #0ea5e9; color: #fff; border-color: #0ea5e9; }
+        .grade-group { border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 12px; margin-bottom: 14px; background: rgba(0,0,0,0.18); }
+        .grade-group > h3 { margin: 0 0 10px; color: #93c5fd; font-size: 15px; }
+        .grade-group table { min-width: 520px; }
+        .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 12px; }
+        .form-grid input, .form-grid select { width: 100%; padding: 8px 10px; border: 1px solid rgba(255,255,255,0.2); border-radius: 6px; background: rgba(0,0,0,0.3); color: #fff; font-size: 13px; }
+        .form-actions { grid-column: 1 / -1; display: flex; gap: 8px; flex-wrap: wrap; }
+        .readonly-hint { color: #fbbf24; font-size: 13px; margin-bottom: 12px; }
+
         .bar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
         .bar input, .bar select { padding: 8px 12px; border: 1px solid rgba(255,255,255,0.2); border-radius: 6px; font-size: 14px; background: rgba(0,0,0,0.3); color: #fff; }
         .bar input::placeholder { color: #64748b; }
@@ -119,6 +130,7 @@
         <button data-tab="test" id="t-tabTest">测试模块</button>
         <button data-tab="board" id="t-tabBoard">直播间看板</button>
         <button data-tab="quotes" id="t-tabQuotes">语录管理</button>
+        <button data-tab="catalog" id="t-tabCatalog">课程与老师</button>
         <button data-tab="apply" id="t-tabApply">管理员申请</button>
     </div>
 
@@ -190,6 +202,80 @@
         <div id="quoteList"></div>
     </div>
 
+    <!-- 课程与老师管理（按年级划分） -->
+    <div class="card" id="panel-catalog" style="display:none">
+        <h2 id="t-catalogTitle">班级课程与老师管理</h2>
+        <p id="catalogHint" style="font-size:13px;color:#94a3b8;margin-bottom:12px;line-height:1.7">
+            按年级分组维护班级课程和授课老师。课程名保持原样，历史预约记录不会因改名或改派老师而丢失。
+        </p>
+        <div class="subtabs">
+            <button class="on" data-catalogtab="classes" id="t-catClasses">班级管理</button>
+            <button data-catalogtab="courses" id="t-catCourses">班级课程</button>
+            <button data-catalogtab="teachers" id="t-catTeachers">老师管理</button>
+        </div>
+
+        <div id="cat-classes">
+            <div class="bar">
+                <input id="catClassGradeFilter" list="catGradeOptions" placeholder="年级，如 2025级" style="width:150px">
+                <input id="catClassNameFilter" placeholder="班级关键字，如 25网工" style="flex:1;min-width:160px">
+                <button onclick="loadCatalogClasses()">查询</button>
+                <button style="background:#475569" onclick="resetCatalogClassFilter()">清空</button>
+            </div>
+            <div class="form-grid" id="catClassForm">
+                <input id="catClassId" type="hidden">
+                <input id="catClassName" maxlength="64" placeholder="班级名称（必填），如 25网工专接本">
+                <input id="catClassGrade" list="catGradeOptions" maxlength="32" placeholder="年级，如 2025级（可留空自动识别）">
+                <input id="catClassCollege" maxlength="64" placeholder="学院（可选，默认网络安全学院）">
+                <div class="form-actions">
+                    <button class="sm" id="catClassSaveBtn" onclick="saveCatalogClass()">新增班级</button>
+                    <button class="sm gray" id="catClassCancelBtn" onclick="resetCatalogClassForm()" style="display:none">取消编辑</button>
+                </div>
+            </div>
+            <div id="catClassList"></div>
+        </div>
+
+        <div id="cat-courses" style="display:none">
+            <div class="bar">
+                <input id="catGradeFilter" list="catGradeOptions" placeholder="年级，如 2025级" style="width:150px">
+                <input id="catClassFilter" list="catClassOptions" placeholder="班级关键字，如 25网工" style="flex:1;min-width:160px">
+                <select id="catTeacherFilter" style="width:180px"><option value="">全部老师</option></select>
+                <button onclick="loadCatalogCourses()">查询</button>
+                <button style="background:#475569" onclick="resetCatalogCourseFilter()">清空</button>
+            </div>
+            <div class="form-grid" id="catCourseForm">
+                <input id="catCourseId" type="hidden">
+                <input id="catCourseName" maxlength="128" placeholder="课程名称（必填）">
+                <input id="catCourseClass" list="catClassOptions" maxlength="64" placeholder="班级，如 25网工专接本">
+                <input id="catCourseGrade" list="catGradeOptions" maxlength="32" placeholder="年级，如 2025级">
+                <select id="catCourseTeacher"><option value="">无账号老师 / 不指派</option></select>
+                <input id="catCourseTeacherName" maxlength="64" placeholder="授课老师姓名（无账号时填写）">
+                <div class="form-actions">
+                    <button class="sm" id="catCourseSaveBtn" onclick="saveCatalogCourse()">新增课程</button>
+                    <button class="sm gray" id="catCourseCancelBtn" onclick="resetCatalogCourseForm()" style="display:none">取消编辑</button>
+                </div>
+            </div>
+            <datalist id="catGradeOptions"></datalist>
+            <datalist id="catClassOptions"></datalist>
+            <div id="catCourseList"></div>
+        </div>
+
+        <div id="cat-teachers" style="display:none">
+            <div class="form-grid" id="catTeacherForm">
+                <input id="catTeacherOriginalId" type="hidden">
+                <input id="catTeacherId" maxlength="64" placeholder="老师工号（必填）">
+                <input id="catTeacherName" maxlength="64" placeholder="老师姓名（必填）">
+                <input id="catTeacherCollege" maxlength="64" placeholder="学院（默认网络安全学院）">
+                <input id="catTeacherPassword" type="password" maxlength="128" placeholder="密码（新增必填，编辑留空不改）">
+                <select id="catTeacherStatus"><option value="active">正常</option><option value="disabled">禁用</option></select>
+                <div class="form-actions">
+                    <button class="sm" id="catTeacherSaveBtn" onclick="saveCatalogTeacher()">新增老师</button>
+                    <button class="sm gray" id="catTeacherCancelBtn" onclick="resetCatalogTeacherForm()" style="display:none">取消编辑</button>
+                </div>
+            </div>
+            <div id="catTeacherList"></div>
+        </div>
+    </div>
+
     <!-- 管理员申请 -->
     <div class="card" id="panel-apply" style="display:none">
         <h2 id="t-applyTitle">管理员操作申请</h2>
@@ -205,7 +291,7 @@
 <script>
     const I18N = {
         zh: {
-            pageTitle:'⚙️ 管理员后台 · 直播实践总览', logout:'← 退出登录', tabStatus:'服务器状态', tabLogs:'操作日志', tabUsers:'用户管理', tabTest:'测试模块', tabBoard:'直播间看板', tabApply:'管理员申请', tabQuotes:'语录管理', quotesTitle:'语录管理', quoteAdd:'添加语录',
+            pageTitle:'⚙️ 管理员后台 · 直播实践总览', logout:'← 退出登录', tabStatus:'服务器状态', tabLogs:'操作日志', tabUsers:'用户管理', tabTest:'测试模块', tabBoard:'直播间看板', tabApply:'管理员申请', tabQuotes:'语录管理', quotesTitle:'语录管理', quoteAdd:'添加语录', tabCatalog:'课程与老师', catalogTitle:'班级课程与老师管理',
             statusTitle:'实时运行状态（每 10 秒自动刷新）', today:'今天', tomorrow:'明天', dayAfter:'后天', room:'直播间', free:'空闲', bookedBy:'已被约', unavailable:'不可预约', nightClosed:'夜间不开放',
             uptime:'运行时间', startedAt:'启动时间', nodeVer:'Node 版本', platform:'操作系统', hostname:'主机名', reqCount:'请求总数', procMem:'进程内存', sysMem:'系统内存', sysMemUsed:'系统内存使用率', cpuInfo:'CPU', cpuCores:'核心数', loadAvg:'负载', dbStatus:'数据库状态', dbLatency:'数据库延迟',
             onlineTitle:'在线用户', statBookings:'总预约数', statActive:'有效预约', statPendingConfirm:'待确认', statPendingScore:'待打分',
@@ -214,7 +300,7 @@
             roleStudent:'学生', roleTeacher:'教师', roleDirector:'主任', roleDean:'三级院长', roleAdmin:'管理员'
         },
         en: {
-            pageTitle:'⚙️ Admin Overview', logout:'← Logout', tabStatus:'Status', tabLogs:'Logs', tabUsers:'Users', tabTest:'Test', tabBoard:'Board', tabApply:'Admin Requests', tabQuotes:'Quotes', quotesTitle:'Quotes', quoteAdd:'Add Quote',
+            pageTitle:'⚙️ Admin Overview', logout:'← Logout', tabStatus:'Status', tabLogs:'Logs', tabUsers:'Users', tabTest:'Test', tabBoard:'Board', tabApply:'Admin Requests', tabQuotes:'Quotes', quotesTitle:'Quotes', quoteAdd:'Add Quote', tabCatalog:'Courses & Teachers', catalogTitle:'Class Courses & Teachers',
             statusTitle:'Real-time Status (Refresh 10s)', today:'Today', tomorrow:'Tomorrow', dayAfter:'Day After', room:'Room', free:'Free', bookedBy:'Booked', unavailable:'Unavailable', nightClosed:'Closed at night',
             uptime:'Uptime', startedAt:'Started At', nodeVer:'Node Version', platform:'OS', hostname:'Hostname', reqCount:'Total Requests', procMem:'Process Memory', sysMem:'System Memory', sysMemUsed:'System Memory Usage', cpuInfo:'CPU', cpuCores:'Cores', loadAvg:'Load Avg', dbStatus:'DB Status', dbLatency:'DB Latency',
             onlineTitle:'Online Users', statBookings:'Total Bookings', statActive:'Active Bookings', statPendingConfirm:'Pending Confirm', statPendingScore:'Pending Score',
@@ -238,24 +324,35 @@
 
     function setLang(l) {
         lang = l; localStorage.setItem('lang', l); document.documentElement.lang = l === 'zh' ? 'zh-CN' : 'en'; applyI18N();
-        if (user) { const tab = document.querySelector('.tabs button[data-tab].on')?.dataset.tab; if(tab === 'status') loadStatus(); else if(tab === 'logs') loadLogs();  else if(tab === 'users') loadAllUsers(); else if(tab === 'test') loadTestAccounts(); else if(tab === 'board') loadBoard(); else if(tab === 'quotes') loadQuotes(); }
+        if (user) { const tab = document.querySelector('.wrap > .tabs button[data-tab].on')?.dataset.tab; if(tab === 'status') loadStatus(); else if(tab === 'logs') loadLogs();  else if(tab === 'users') loadAllUsers(); else if(tab === 'test') loadTestAccounts(); else if(tab === 'board') loadBoard(); else if(tab === 'quotes') loadQuotes(); else if(tab === 'catalog') loadCatalog(); }
     }
     function applyI18N() {
         document.getElementById('t-pageTitle').innerText = T('pageTitle'); document.getElementById('t-logout').innerText = T('logout');
         document.getElementById('t-tabStatus').innerText = T('tabStatus'); document.getElementById('t-tabLogs').innerText = T('tabLogs'); document.getElementById('t-tabUsers').innerText = T('tabUsers'); document.getElementById('t-tabTest').innerText = T('tabTest'); document.getElementById('t-tabBoard').innerText = T('tabBoard'); const ta = document.getElementById('t-tabApply'); if (ta) ta.innerText = T('tabApply');
         const tq = document.getElementById('t-tabQuotes'); if (tq) tq.innerText = T('tabQuotes');
+        const tc = document.getElementById('t-tabCatalog'); if (tc) tc.innerText = T('tabCatalog');
+        const ct = document.getElementById('t-catalogTitle'); if (ct) ct.innerText = T('catalogTitle');
         const qs = document.getElementById('t-quotesTitle'); if (qs) qs.innerText = T('quotesTitle');
         const qa = document.getElementById('t-quoteAdd'); if (qa) qa.innerText = T('quoteAdd');
         document.getElementById('t-statusTitle').innerText = T('statusTitle'); document.getElementById('t-today').innerText = T('today'); document.getElementById('t-tomorrow').innerText = T('tomorrow'); const tda = document.getElementById('t-dayAfter'); if (tda) tda.innerText = T('dayAfter');
         document.getElementById('btn-zh').classList.toggle('on', lang === 'zh'); document.getElementById('btn-en').classList.toggle('on', lang === 'en');
     }
 
-    document.querySelectorAll('.tabs button').forEach(b => {
+    document.querySelectorAll('.wrap > .tabs button').forEach(b => {
         b.onclick = () => {
             if (b.dataset.applyfilter) { document.querySelectorAll('.tabs button[data-applyfilter]').forEach(x => x.classList.remove('on')); b.classList.add('on'); applyFilter = b.dataset.applyfilter; loadApplyRequests(); return; }
-            if (!b.dataset.tab) return; document.querySelectorAll('.tabs button[data-tab]').forEach(x => x.classList.remove('on')); b.classList.add('on');
-            const tab = b.dataset.tab; ['status','logs','users','test','board','quotes','apply'].forEach(t => { document.getElementById('panel-' + t).style.display = t === tab ? 'block' : 'none'; });
-            if (tab === 'status') loadStatus(); else if (tab === 'logs') loadLogs();  else if (tab === 'users') loadAllUsers(); else if (tab === 'test') loadTestAccounts(); else if (tab === 'board') loadBoard(); else if (tab === 'quotes') loadQuotes(); else if (tab === 'apply') loadApplyRequests();
+            if (!b.dataset.tab) return; document.querySelectorAll('.wrap > .tabs button[data-tab]').forEach(x => x.classList.remove('on')); b.classList.add('on');
+            const tab = b.dataset.tab; ['status','logs','users','test','board','quotes','catalog','apply'].forEach(t => { document.getElementById('panel-' + t).style.display = t === tab ? 'block' : 'none'; });
+            if (tab === 'status') loadStatus(); else if (tab === 'logs') loadLogs();  else if (tab === 'users') loadAllUsers(); else if (tab === 'test') loadTestAccounts(); else if (tab === 'board') loadBoard(); else if (tab === 'quotes') loadQuotes(); else if (tab === 'catalog') loadCatalog(); else if (tab === 'apply') loadApplyRequests();
+        };
+    });
+    document.querySelectorAll('.subtabs button[data-catalogtab]').forEach(b => {
+        b.onclick = () => {
+            document.querySelectorAll('.subtabs button[data-catalogtab]').forEach(x => x.classList.remove('on')); b.classList.add('on');
+            const sub = b.dataset.catalogtab;
+            document.getElementById('cat-classes').style.display = sub === 'classes' ? 'block' : 'none';
+            document.getElementById('cat-courses').style.display = sub === 'courses' ? 'block' : 'none';
+            document.getElementById('cat-teachers').style.display = sub === 'teachers' ? 'block' : 'none';
         };
     });
     document.querySelectorAll('.date-btn').forEach(b => { b.onclick = () => { document.querySelectorAll('.date-btn').forEach(x => x.classList.remove('on')); b.classList.add('on'); boardDate = dateFromKey(b.dataset.date); loadBoard(); }; });
@@ -325,6 +422,263 @@
             showToast('网络异常，删除失败', true);
             if (btn) btn.disabled = false;
         }
+    }
+
+    // ================= 班级课程与老师管理 =================
+    let catalogData = null;
+
+    function gradeCompare(a, b) {
+        const ay = String(a).match(/^(\d{4})级?$/), by = String(b).match(/^(\d{4})级?$/);
+        if (ay && by) return Number(by[1]) - Number(ay[1]);
+        if (ay) return -1; if (by) return 1;
+        return String(b).localeCompare(String(a), 'zh-CN');
+    }
+    function groupedByGrade(list, getKey) {
+        const map = {};
+        list.forEach(item => { const k = getKey(item) || '未分组'; (map[k] = map[k] || []).push(item); });
+        return Object.keys(map).sort(gradeCompare).map(k => ({ grade: k, items: map[k] }));
+    }
+    async function catalogApi(url, body) {
+        const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.message || '操作失败');
+        return data;
+    }
+
+    async function loadCatalog() {
+        try {
+            const res = await fetch('/api/admin/catalog?t=' + Date.now());
+            const data = await res.json();
+            if (!res.ok) { showToast(data.message || '加载失败', true); return; }
+            catalogData = data;
+            isSuper = !!data.isSuper;
+            const hint = document.getElementById('catalogHint');
+            if (hint) hint.innerText = isSuper
+                ? '按年级分组维护班级、班级课程和授课老师。课程名保持原样，历史预约记录不会因改名或改派老师而丢失。'
+                : '您不是系统管理员：此处只能查看。班级/课程/老师的增删改需由系统管理员 admin 操作。';
+            const grades = data.grades || [], classes = data.classes || [], teachers = data.teachers || [];
+            const gradeOpts = grades.map(g => '<option value="' + escapeHtml(g) + '"></option>').join('');
+            const classOpts = classes.map(c => '<option value="' + escapeHtml(c) + '"></option>').join('');
+            ['catGradeOptions'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = gradeOpts; });
+            ['catClassOptions'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = classOpts; });
+            const teacherOpts = '<option value="">全部老师</option>' + teachers.map(t => '<option value="' + escapeHtml(t.teacherId) + '">' + escapeHtml(t.name) + '</option>').join('');
+            const filterEl = document.getElementById('catTeacherFilter'); if (filterEl) filterEl.innerHTML = teacherOpts;
+            const formEl = document.getElementById('catCourseTeacher');
+            if (formEl) formEl.innerHTML = '<option value="">无账号老师 / 不指派</option>' + teachers.map(t => '<option value="' + escapeHtml(t.teacherId) + '">' + escapeHtml(t.name) + '（' + escapeHtml(t.teacherId) + '）</option>').join('');
+            document.querySelectorAll('#catClassForm input, #catClassForm button, #catCourseForm input, #catCourseForm select, #catCourseForm button, #catTeacherForm input, #catTeacherForm select, #catTeacherForm button').forEach(el => { el.disabled = !isSuper; });
+            loadCatalogClasses(); loadCatalogCourses(); loadCatalogTeachers();
+        } catch (e) { showToast('网络异常，课程数据加载失败', true); }
+    }
+
+    // ---------- 班级管理 ----------
+    function resetCatalogClassFilter() {
+        ['catClassGradeFilter','catClassNameFilter'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        loadCatalogClasses();
+    }
+    function loadCatalogClasses() {
+        if (!catalogData) return;
+        const box = document.getElementById('catClassList'); if (!box) return;
+        const grade = (document.getElementById('catClassGradeFilter').value || '').trim();
+        const kw = (document.getElementById('catClassNameFilter').value || '').trim().toLowerCase();
+        const list = (catalogData.classList || []).filter(c =>
+            (!grade || c.grade === grade) && (!kw || c.name.toLowerCase().includes(kw) || c.college.toLowerCase().includes(kw)));
+        if (!list.length) { box.innerHTML = '<div class="empty">还没有班级，可在上方添加；历史课程/学生里的班级会在服务启动时自动收录</div>'; return; }
+        const groups = groupedByGrade(list, c => c.grade);
+        box.innerHTML = groups.map(g => `
+            <div class="grade-group">
+                <h3>🎓 ${escapeHtml(g.grade)} <span style="font-size:12px;color:#64748b">（${g.items.length} 个班级）</span></h3>
+                <div class="table-wrapper"><table>
+                    <thead><tr><th>班级名称</th><th>年级</th><th>学院</th><th>课程数</th><th>学生数</th><th>操作</th></tr></thead>
+                    <tbody>${g.items.map(c => `
+                        <tr>
+                            <td>${escapeHtml(c.name)}</td>
+                            <td>${escapeHtml(c.grade || '-')}</td>
+                            <td>${escapeHtml(c.college || '-')}</td>
+                            <td>${c.courseCount}</td>
+                            <td>${c.studentCount}</td>
+                            <td>${isSuper ? `<button class="sm gray" onclick="editCatalogClass(${c.id})">编辑</button> <button class="sm red" onclick="delCatalogClass(${c.id})">删除</button>` : '<span style="color:#64748b">只读</span>'}</td>
+                        </tr>`).join('')}</tbody>
+                </table></div>
+            </div>`).join('');
+    }
+    function resetCatalogClassForm() {
+        ['catClassId','catClassName','catClassGrade','catClassCollege'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        const btn = document.getElementById('catClassSaveBtn'); if (btn) btn.innerText = '新增班级';
+        const cancel = document.getElementById('catClassCancelBtn'); if (cancel) cancel.style.display = 'none';
+    }
+    function editCatalogClass(id) {
+        const c = (catalogData.classList || []).find(x => x.id === id); if (!c) return;
+        document.getElementById('catClassId').value = c.id;
+        document.getElementById('catClassName').value = c.name;
+        document.getElementById('catClassGrade').value = c.grade || '';
+        document.getElementById('catClassCollege').value = c.college || '';
+        document.getElementById('catClassSaveBtn').innerText = '保存修改';
+        document.getElementById('catClassCancelBtn').style.display = 'inline-block';
+        document.getElementById('catClassName').focus();
+    }
+    async function saveCatalogClass() {
+        if (!isSuper) return showToast('只有系统管理员可以修改班级', true);
+        const body = {
+            id: Number(document.getElementById('catClassId').value || 0),
+            name: (document.getElementById('catClassName').value || '').trim(),
+            grade: (document.getElementById('catClassGrade').value || '').trim(),
+            college: (document.getElementById('catClassCollege').value || '').trim()
+        };
+        if (!body.name) { showToast('请填写班级名称', true); return; }
+        const btn = document.getElementById('catClassSaveBtn'); btn.disabled = true;
+        try { await catalogApi('/api/admin/catalog/class/save', body); showToast(body.id ? '班级已更新' : '班级已新增'); resetCatalogClassForm(); await loadCatalog(); }
+        catch (e) { showToast(e.message, true); }
+        finally { btn.disabled = false; }
+    }
+    async function delCatalogClass(id) {
+        const c = (catalogData.classList || []).find(x => x.id === id); if (!c) return;
+        if (!confirm('确定删除班级「' + c.name + '」？\n仍被课程或学生使用的班级无法删除，需要先改派。')) return;
+        try { await catalogApi('/api/admin/catalog/class/delete', { id }); showToast('班级已删除'); await loadCatalog(); }
+        catch (e) { showToast(e.message, true); }
+    }
+
+    function resetCatalogCourseFilter() {
+        ['catGradeFilter','catClassFilter'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        const sel = document.getElementById('catTeacherFilter'); if (sel) sel.value = '';
+        loadCatalogCourses();
+    }
+    function loadCatalogCourses() {
+        if (!catalogData) return;
+        const box = document.getElementById('catCourseList'); if (!box) return;
+        const grade = (document.getElementById('catGradeFilter').value || '').trim();
+        const cls = (document.getElementById('catClassFilter').value || '').trim().toLowerCase();
+        const teacherId = (document.getElementById('catTeacherFilter').value || '').trim();
+        let list = catalogData.courses.filter(c =>
+            (!grade || c.grade === grade) &&
+            (!cls || c.className.toLowerCase().includes(cls) || c.name.toLowerCase().includes(cls)) &&
+            (!teacherId || c.teacherId === teacherId));
+        if (!list.length) { box.innerHTML = '<div class="empty">没有符合条件的课程，可在上方添加</div>'; return; }
+        const groups = groupedByGrade(list, c => c.grade);
+        box.innerHTML = groups.map(g => `
+            <div class="grade-group">
+                <h3>🎓 ${escapeHtml(g.grade)} <span style="font-size:12px;color:#64748b">（${g.items.length} 门）</span></h3>
+                <div class="table-wrapper"><table>
+                    <thead><tr><th>课程名称</th><th>班级</th><th>授课老师</th><th>预约数</th><th>操作</th></tr></thead>
+                    <tbody>${g.items.map(c => `
+                        <tr>
+                            <td>${escapeHtml(c.name)}</td>
+                            <td>${escapeHtml(c.className || '-')}</td>
+                            <td>${escapeHtml(c.teacherName || '-')}${c.teacherId ? '<span style="color:#64748b;font-size:11px">（' + escapeHtml(c.teacherId) + '）</span>' : ''}</td>
+                            <td>${c.bookingCount}</td>
+                            <td>${isSuper ? `<button class="sm gray" onclick="editCatalogCourse(${c.id})">编辑</button> <button class="sm red" onclick="delCatalogCourse(${c.id})">删除</button>` : '<span style="color:#64748b">只读</span>'}</td>
+                        </tr>`).join('')}</tbody>
+                </table></div>
+            </div>`).join('');
+    }
+    function resetCatalogCourseForm() {
+        ['catCourseId','catCourseName','catCourseClass','catCourseGrade','catCourseTeacherName'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        const t = document.getElementById('catCourseTeacher'); if (t) t.value = '';
+        const btn = document.getElementById('catCourseSaveBtn'); if (btn) btn.innerText = '新增课程';
+        const cancel = document.getElementById('catCourseCancelBtn'); if (cancel) cancel.style.display = 'none';
+    }
+    function editCatalogCourse(id) {
+        const c = (catalogData.courses || []).find(x => x.id === id); if (!c) return;
+        document.getElementById('catCourseId').value = c.id;
+        document.getElementById('catCourseName').value = c.name;
+        document.getElementById('catCourseClass').value = c.className || '';
+        document.getElementById('catCourseGrade').value = c.grade || '';
+        document.getElementById('catCourseTeacher').value = c.teacherId || '';
+        document.getElementById('catCourseTeacherName').value = c.teacherId ? '' : (c.teacherName || '');
+        document.getElementById('catCourseSaveBtn').innerText = '保存修改';
+        document.getElementById('catCourseCancelBtn').style.display = 'inline-block';
+        document.getElementById('catCourseName').focus();
+    }
+    async function saveCatalogCourse() {
+        if (!isSuper) return showToast('只有系统管理员可以修改课程', true);
+        const body = {
+            id: Number(document.getElementById('catCourseId').value || 0),
+            name: (document.getElementById('catCourseName').value || '').trim(),
+            className: (document.getElementById('catCourseClass').value || '').trim(),
+            grade: (document.getElementById('catCourseGrade').value || '').trim(),
+            teacherId: (document.getElementById('catCourseTeacher').value || '').trim(),
+            teacherName: (document.getElementById('catCourseTeacherName').value || '').trim()
+        };
+        if (!body.name) { showToast('请填写课程名称', true); return; }
+        const btn = document.getElementById('catCourseSaveBtn'); btn.disabled = true;
+        try { await catalogApi('/api/admin/catalog/course/save', body); showToast(body.id ? '课程已更新' : '课程已新增'); resetCatalogCourseForm(); await loadCatalog(); }
+        catch (e) { showToast(e.message, true); }
+        finally { btn.disabled = false; }
+    }
+    async function delCatalogCourse(id) {
+        const c = (catalogData.courses || []).find(x => x.id === id); if (!c) return;
+        if (!confirm('确定删除课程「' + c.name + '」？\n已被预约引用的课程无法删除，需要先改派或修改课程名。')) return;
+        try { await catalogApi('/api/admin/catalog/course/delete', { id }); showToast('课程已删除'); await loadCatalog(); }
+        catch (e) { showToast(e.message, true); }
+    }
+
+    function loadCatalogTeachers() {
+        if (!catalogData) return;
+        const box = document.getElementById('catTeacherList'); if (!box) return;
+        const teachers = catalogData.teachers || [], courses = catalogData.courses || [];
+        const map = {};
+        courses.forEach(c => {
+            if (!c.teacherId) return;
+            const key = c.grade || '未分组';
+            (map[key] = map[key] || {})[c.teacherId] = ((map[key] || {})[c.teacherId] || 0) + 1;
+        });
+        const groups = Object.keys(map).sort(gradeCompare).map(g => ({ grade: g, teachers: Object.keys(map[g]).map(id => ({ id, count: map[g][id] })) }));
+        const assigned = new Set(); groups.forEach(g => g.teachers.forEach(t => assigned.add(t.id)));
+        const unassigned = teachers.filter(t => !assigned.has(t.teacherId)).map(t => ({ id: t.teacherId, count: 0 }));
+        if (unassigned.length) groups.push({ grade: '未分配课程', teachers: unassigned });
+        if (!groups.length) { box.innerHTML = '<div class="empty">还没有老师，可在上方添加</div>'; return; }
+        box.innerHTML = groups.map(g => {
+            const rows = g.teachers.map(t => {
+                const teacher = teachers.find(x => x.teacherId === t.id) || { name: t.id, college: '', status: '' };
+                const disabled = teacher.status === 'disabled' ? '<span style="color:#f87171">已禁用</span>' : '<span style="color:#34d399">正常</span>';
+                return `<tr>
+                    <td>${escapeHtml(teacher.name)}</td><td>${escapeHtml(t.id)}</td><td>${escapeHtml(teacher.college || '-')}</td>
+                    <td>${disabled}</td><td>${t.count}</td>
+                    <td>${isSuper ? `<button class="sm gray" onclick="editCatalogTeacher('${escapeHtml(t.id)}')">编辑</button> <button class="sm red" onclick="delCatalogTeacher('${escapeHtml(t.id)}')">删除</button>` : '<span style="color:#64748b">只读</span>'}</td>
+                </tr>`;
+            }).join('');
+            return `<div class="grade-group"><h3>👨‍🏫 ${escapeHtml(g.grade)} <span style="font-size:12px;color:#64748b">（${g.teachers.length} 位老师，同一老师可能出现在多个年级）</span></h3>
+                <div class="table-wrapper"><table><thead><tr><th>姓名</th><th>工号</th><th>学院</th><th>状态</th><th>本年级课程</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+        }).join('');
+    }
+    function resetCatalogTeacherForm() {
+        ['catTeacherOriginalId','catTeacherId','catTeacherName','catTeacherCollege','catTeacherPassword'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+        const s = document.getElementById('catTeacherStatus'); if (s) s.value = 'active';
+        const btn = document.getElementById('catTeacherSaveBtn'); if (btn) btn.innerText = '新增老师';
+        const cancel = document.getElementById('catTeacherCancelBtn'); if (cancel) cancel.style.display = 'none';
+    }
+    function editCatalogTeacher(teacherId) {
+        const t = (catalogData.teachers || []).find(x => x.teacherId === teacherId); if (!t) return;
+        document.getElementById('catTeacherOriginalId').value = t.teacherId;
+        document.getElementById('catTeacherId').value = t.teacherId;
+        document.getElementById('catTeacherName').value = t.name;
+        document.getElementById('catTeacherCollege').value = t.college;
+        document.getElementById('catTeacherPassword').value = '';
+        document.getElementById('catTeacherStatus').value = t.status || 'active';
+        document.getElementById('catTeacherSaveBtn').innerText = '保存修改';
+        document.getElementById('catTeacherCancelBtn').style.display = 'inline-block';
+        document.getElementById('catTeacherName').focus();
+    }
+    async function saveCatalogTeacher() {
+        if (!isSuper) return showToast('只有系统管理员可以修改老师', true);
+        const body = {
+            originalId: (document.getElementById('catTeacherOriginalId').value || '').trim(),
+            teacherId: (document.getElementById('catTeacherId').value || '').trim(),
+            name: (document.getElementById('catTeacherName').value || '').trim(),
+            college: (document.getElementById('catTeacherCollege').value || '').trim(),
+            password: (document.getElementById('catTeacherPassword').value || '').trim(),
+            status: (document.getElementById('catTeacherStatus').value || 'active').trim()
+        };
+        if (!body.teacherId || !body.name) { showToast('请填写老师工号和姓名', true); return; }
+        const btn = document.getElementById('catTeacherSaveBtn'); btn.disabled = true;
+        try { await catalogApi('/api/admin/catalog/teacher/save', body); showToast(body.originalId ? '老师已更新' : '老师已新增'); resetCatalogTeacherForm(); await loadCatalog(); }
+        catch (e) { showToast(e.message, true); }
+        finally { btn.disabled = false; }
+    }
+    async function delCatalogTeacher(teacherId) {
+        const t = (catalogData.teachers || []).find(x => x.teacherId === teacherId); if (!t) return;
+        if (!confirm('确定删除老师「' + t.name + '」（' + teacherId + '）？\n名下还有课程或打分记录的老师无法删除，需要先改派。')) return;
+        try { await catalogApi('/api/admin/catalog/teacher/delete', { teacherId }); showToast('老师已删除'); await loadCatalog(); }
+        catch (e) { showToast(e.message, true); }
     }
 
     // 实时状态渲染
