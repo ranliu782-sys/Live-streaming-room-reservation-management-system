@@ -41,7 +41,9 @@ const REQUIRED_COLUMNS = [
     { table: 'admin_action_requests', column: 'used_at', ddl: "ALTER TABLE admin_action_requests ADD COLUMN used_at DATETIME DEFAULT NULL AFTER review_at" },
     // 管理员端「班级课程 / 老师管理」：课程显式记录班级与年级，列表按年级分组展示
     { table: 'courses', column: 'class_name', ddl: "ALTER TABLE courses ADD COLUMN class_name VARCHAR(64) NOT NULL DEFAULT '' AFTER name" },
-    { table: 'courses', column: 'grade', ddl: "ALTER TABLE courses ADD COLUMN grade VARCHAR(32) NOT NULL DEFAULT '' AFTER class_name" }
+    { table: 'courses', column: 'grade', ddl: "ALTER TABLE courses ADD COLUMN grade VARCHAR(32) NOT NULL DEFAULT '' AFTER class_name" },
+    // 管理员端「学生管理」：学生显式记录年级，可自行选择，不再只靠班级名推断
+    { table: 'students', column: 'grade', ddl: "ALTER TABLE students ADD COLUMN grade VARCHAR(32) NOT NULL DEFAULT '' AFTER class_name" }
 ];
 
 const REQUIRED_TABLES = [
@@ -158,6 +160,18 @@ async function backfillClasses() {
         if (added > 0) console.log(`✅ 已回填 ${added} 个班级到班级库`);
     } catch (e) { console.error('⚠️ 班级回填失败:', e.message); }
 }
+// 学生年级回填：历史学生没有 grade 字段，按班级名推断一次，之后由管理员自行维护
+async function backfillStudentGrades() {
+    try {
+        const [rows] = await pool.query("SELECT student_no, class_name FROM students WHERE IFNULL(grade,'') = '' AND IFNULL(class_name,'') <> ''");
+        let filled = 0;
+        for (const r of rows) {
+            const grade = inferClassGrade(r.class_name);
+            if (grade) { await pool.query('UPDATE students SET grade=? WHERE student_no=?', [grade, r.student_no]); filled++; }
+        }
+        if (filled > 0) console.log(`✅ 已为 ${filled} 名学生回填年级`);
+    } catch (e) { console.error('⚠️ 学生年级回填失败:', e.message); }
+}
 
 // 数据库错误转成看得懂的话，避免把 SQL 原文丢给老师
 function dbErrorMessage(e) {
@@ -168,7 +182,7 @@ function dbErrorMessage(e) {
 }
 
 (async () => {
-    try { const conn = await pool.getConnection(); console.log('✅ MySQL 连接成功'); conn.release(); await ensureSchema(); await backfillCourseGroups(); await backfillClasses(); }
+    try { const conn = await pool.getConnection(); console.log('✅ MySQL 连接成功'); conn.release(); await ensureSchema(); await backfillCourseGroups(); await backfillClasses(); await backfillStudentGrades(); }
     catch (e) { console.error('❌ MySQL 连接失败：', e.message); }
 })();
 
@@ -630,6 +644,15 @@ app.get('/api/admin/catalog', async (req, res) => {
             status: catalogText(t.status), courseCount: Number(t.course_count || 0),
             grades: catalogText(t.grades).split(',').filter(Boolean)
         }));
+        const [studentRows] = await pool.query(`
+            SELECT s.student_no, s.name, s.college, IFNULL(s.class_name,'') AS class_name,
+                   IFNULL(s.grade,'') AS grade, s.status
+              FROM students s
+             ORDER BY s.grade DESC, s.class_name ASC, s.student_no ASC`);
+        const students = studentRows.map(s => ({
+            studentNo: catalogText(s.student_no), name: catalogText(s.name), college: catalogText(s.college),
+            className: catalogText(s.class_name), grade: catalogText(s.grade), status: catalogText(s.status)
+        }));
         const [classRows] = await pool.query(`
             SELECT cl.id, cl.name, IFNULL(cl.grade,'') AS grade, IFNULL(cl.college,'') AS college,
                    (SELECT COUNT(*) FROM courses c WHERE c.class_name=cl.name) AS course_count,
@@ -640,11 +663,11 @@ app.get('/api/admin/catalog', async (req, res) => {
             id: cl.id, name: catalogText(cl.name), grade: catalogText(cl.grade), college: catalogText(cl.college),
             courseCount: Number(cl.course_count || 0), studentCount: Number(cl.student_count || 0)
         }));
-        const grades = Array.from(new Set([...courses.map(c => c.grade), ...teachers.flatMap(t => t.grades), ...classList.map(c => c.grade)].filter(Boolean)))
+        const grades = Array.from(new Set([...courses.map(c => c.grade), ...teachers.flatMap(t => t.grades), ...classList.map(c => c.grade), ...students.map(s => s.grade)].filter(Boolean)))
             .sort((a, b) => b.localeCompare(a, 'zh-CN'));
-        const classes = Array.from(new Set([...courses.map(c => c.className), ...classList.map(c => c.name)].filter(Boolean)))
+        const classes = Array.from(new Set([...courses.map(c => c.className), ...classList.map(c => c.name), ...students.map(s => s.className)].filter(Boolean)))
             .sort((a, b) => a.localeCompare(b, 'zh-CN'));
-        res.json({ code: 'OK', isSuper: isSuperAdmin(adminId), courses, teachers, grades, classes, classList });
+        res.json({ code: 'OK', isSuper: isSuperAdmin(adminId), courses, teachers, grades, classes, classList, students });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
 });
 
@@ -802,6 +825,70 @@ app.post('/api/admin/catalog/class/delete', async (req, res) => {
         await pool.query('DELETE FROM classes WHERE id=?', [id]);
         addLog(req, '删除班级', name);
         res.json({ code: 'OK', message: '班级已删除' });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
+});
+
+// 管理员端学生管理：新增 / 编辑。年级由管理员自行选择，不再强制从班级名推断
+app.post('/api/admin/catalog/student/save', async (req, res) => {
+    const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
+    const originalNo = catalogText(req.body.originalNo);
+    const studentNo = catalogText(req.body.studentNo);
+    const name = catalogText(req.body.name);
+    const college = catalogText(req.body.college) || '网络安全学院';
+    const className = catalogText(req.body.className);
+    const grade = normalizeGrade(req.body.grade);
+    const password = catalogText(req.body.password);
+    const status = catalogText(req.body.status) || 'active';
+    const isNew = !originalNo;
+    if (!studentNo || !name) return res.status(400).json({ code: 'BAD_REQUEST', message: '学号和姓名不能为空' });
+    if (studentNo.length > 64 || name.length > 64) return res.status(400).json({ code: 'BAD_REQUEST', message: '学号或姓名不能超过 64 字' });
+    if (status !== 'active' && status !== 'disabled') return res.status(400).json({ code: 'BAD_REQUEST', message: '学生状态无效' });
+    if (isNew && password.length < 6) return res.status(400).json({ code: 'BAD_REQUEST', message: '新增学生必须设置至少 6 位密码' });
+    if (!isNew && password && password.length < 6) return res.status(400).json({ code: 'BAD_REQUEST', message: '密码至少 6 位' });
+    try {
+        const [dup] = await pool.query('SELECT student_no FROM students WHERE student_no=? AND student_no<>? LIMIT 1', [studentNo, originalNo || studentNo]);
+        if (dup.length > 0) return res.status(400).json({ code: 'DUPLICATED', message: '该学号已存在' });
+        if (isNew) {
+            const [ex] = await pool.query('SELECT student_no FROM students WHERE student_no=? LIMIT 1', [studentNo]);
+            if (ex.length > 0) return res.status(400).json({ code: 'DUPLICATED', message: '该学号已存在' });
+            await pool.query('INSERT INTO students (student_no, name, college, class_name, grade, password_hash, status, fail_count) VALUES (?,?,?,?,?,?,?,0)', [studentNo, name, college, className, grade, password, status]);
+            await syncPasswordAllRoles(studentNo, password, false);
+            addLog(req, '新增学生', `${studentNo} · ${name} · ${grade || '未分组'} · ${className || '未分班'}`);
+            return res.json({ code: 'OK', message: '学生已添加' });
+        }
+        const [old] = await pool.query('SELECT student_no FROM students WHERE student_no=? LIMIT 1', [originalNo]);
+        if (old.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '学生不存在' });
+        await pool.query('UPDATE students SET student_no=?, name=?, college=?, class_name=?, grade=?, status=? WHERE student_no=?', [studentNo, name, college, className, grade, status, originalNo]);
+        if (studentNo !== originalNo) {
+            // 学号改动要同步到所有引用表，避免预约/打分记录断链
+            for (const table of ['bookings','group_scores','pre_submit_requests','score_change_requests','submit_reminders','password_change_requests']) {
+                try { await pool.query(`UPDATE ${table} SET student_no=? WHERE student_no=?`, [studentNo, originalNo]); } catch (e) { /* 表可能不存在，忽略 */ }
+            }
+        }
+        // 只有填了新密码才同步，留空时保留原密码，避免误把密码清空
+        if (password) await syncPasswordAllRoles(studentNo, password, false);
+        addLog(req, '编辑学生', `${studentNo} · ${name} · ${grade || '未分组'}`);
+        res.json({ code: 'OK', message: '学生已更新' });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
+});
+
+// 管理员端学生管理：删除。有预约或打分记录时拒绝删除
+app.post('/api/admin/catalog/student/delete', async (req, res) => {
+    const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
+    const studentNo = catalogText(req.body.studentNo); if (!studentNo) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失' });
+    try {
+        const [rows] = await pool.query('SELECT name FROM students WHERE student_no=? LIMIT 1', [studentNo]);
+        if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '学生不存在' });
+        let used = 0;
+        for (const table of ['bookings','group_scores','pre_submit_requests','score_change_requests','submit_reminders']) {
+            try { const [[c]] = await pool.query(`SELECT COUNT(*) AS n FROM ${table} WHERE student_no=?`, [studentNo]); used += Number(c.n || 0); } catch (e) { /* 表可能不存在，忽略 */ }
+        }
+        if (used > 0) return res.status(409).json({ code: 'IN_USE', message: `该学生已有 ${used} 条预约/打分等记录，不能删除（可改为禁用）` });
+        await pool.query('DELETE FROM students WHERE student_no=?', [studentNo]);
+        addLog(req, '删除学生', `${studentNo} · ${catalogText(rows[0].name)}`);
+        res.json({ code: 'OK', message: '学生已删除' });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
 });
 
