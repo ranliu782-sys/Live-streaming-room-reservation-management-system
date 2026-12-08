@@ -9,9 +9,32 @@ const PORT = 8081;
 // 直播结束后多少天仍未提交网盘链接，视为逾期（逾期后暂停该生预约，直到教师确认已提交）
 const SUBMIT_GRACE_DAYS = 3;
 
-const COOKIE_SECRET = 'live-booking-secret-key-2026-please-change';
+// 会话签名密钥：不再写死在源码里。
+// 取值顺序：环境变量 COOKIE_SECRET → 服务器本机 .session-secret 文件 → 首次启动随机生成并落盘。
+// 密钥只存在于服务器本机，源码即使泄露也无法伪造登录态。
+const crypto = require('crypto');
+const fs = require('fs');
+function loadSessionSecret() {
+    const envSecret = process.env.COOKIE_SECRET;
+    if (envSecret && envSecret.length >= 32) return envSecret;
+    const secretFile = path.join(__dirname, '.session-secret');
+    try {
+        if (fs.existsSync(secretFile)) {
+            const saved = String(fs.readFileSync(secretFile, 'utf8')).trim();
+            if (saved.length >= 32) return saved;
+        }
+        const fresh = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(secretFile, fresh, { mode: 0o600 });
+        console.log('🔐 已生成随机会话密钥并保存到 .session-secret（该文件不可随源码分发）');
+        return fresh;
+    } catch (e) {
+        console.error('⚠️ 会话密钥文件读写失败，改用进程内随机密钥（重启后需重新登录）:', e.message);
+        return crypto.randomBytes(32).toString('hex');
+    }
+}
+const COOKIE_SECRET = loadSessionSecret();
 const COOKIE_NAME = 'user_token';
-const COOKIE_MAX_AGE = 7 * 24 * 3600 * 1000;
+const COOKIE_MAX_AGE = 12 * 3600 * 1000; // 会话有效期由 7 天缩短为 12 小时
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json());
@@ -24,8 +47,9 @@ app.use(express.static(path.join(__dirname, 'public'), {
 }));
 
 const pool = mysql.createPool({
-    host: 'localhost', port: 3306, user: 'root', password: 'liurootA',
-    database: 'live_booking', charset: 'utf8mb4', dateStrings: true,
+    host: process.env.DB_HOST || 'localhost', port: Number(process.env.DB_PORT) || 3306,
+    user: process.env.DB_USER || 'root', password: process.env.DB_PASSWORD || '',
+    database: process.env.DB_NAME || 'live_booking', charset: 'utf8mb4', dateStrings: true,
     waitForConnections: true, connectionLimit: 10, queueLimit: 0
 });
 
@@ -273,6 +297,14 @@ process.on('unhandledRejection', async (reason) => { await addErrorLog(null, '�
 // 存在严重越权风险。如需批量重置密码，请通过数据库或管理后台操作。
 
 // 🌟 正式登录接口：带强清洗
+// 登录失败锁定：同一 IP+账号连续失败 5 次，锁定 10 分钟，防撞库/暴力破解
+const loginFailMap = new Map();
+const LOGIN_MAX_FAIL = 5, LOGIN_LOCK_MS = 10 * 60 * 1000;
+function loginKeyOf(req, userId) {
+    const ip = String(req.ip || (req.socket && req.socket.remoteAddress) || '').replace('::ffff:', '');
+    return ip + '|' + userId;
+}
+
 app.post('/api/login', async (req, res) => {
     let userId = String(req.body.userId || '').trim().replace(/[\uFF01-\uFF5E]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
     let password = String(req.body.password || '').trim().replace(/[\uFF01-\uFF5E]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
@@ -281,6 +313,13 @@ app.post('/api/login', async (req, res) => {
     console.log("🔥 收到登录请求，账号:", userId, "（密码已隐藏）");
 
     if (!userId || !password) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失' });
+
+    const failKey = loginKeyOf(req, userId);
+    const failRec = loginFailMap.get(failKey);
+    if (failRec && failRec.until > Date.now()) {
+        const mins = Math.ceil((failRec.until - Date.now()) / 60000);
+        return res.status(429).json({ code: 'TOO_MANY_ATTEMPTS', message: `登录失败次数过多，请 ${mins} 分钟后再试` });
+    }
 
     try {
         let foundList = [];
@@ -305,6 +344,10 @@ app.post('/api/login', async (req, res) => {
 
         if (foundList.length === 0) {
             console.log("❌ 登录失败：账号或密码错误");
+            const rec = loginFailMap.get(failKey) || { count: 0, until: 0 };
+            rec.count += 1;
+            if (rec.count >= LOGIN_MAX_FAIL) { rec.until = Date.now() + LOGIN_LOCK_MS; rec.count = 0; }
+            loginFailMap.set(failKey, rec);
             return res.status(401).json({ code: 'WRONG_PASSWORD', message: '账号不存在或密码错误' });
         }
 
@@ -318,6 +361,7 @@ app.post('/api/login', async (req, res) => {
 
         const { role, cfg, user } = foundList[0];
         await pool.query(`UPDATE ${cfg.table} SET fail_count=0 WHERE ${cfg.idField}=?`, [user[cfg.idField]]);
+        loginFailMap.delete(failKey);
 
         const token = Buffer.from(JSON.stringify({ role, id: user[cfg.idField] })).toString('base64');
         res.cookie(COOKIE_NAME, token, { signed: true, httpOnly: true, maxAge: COOKIE_MAX_AGE, sameSite: 'lax' });
