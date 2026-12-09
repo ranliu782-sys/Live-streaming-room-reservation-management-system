@@ -49,7 +49,7 @@
         .date-bar button { padding: 8px 14px; border: 1px solid rgba(255,255,255,0.2); background: transparent; color: #cbd5e1; border-radius: 6px; cursor: pointer; font-size: 14px; }
         .date-bar button.on { background: #3b82f6; color: #fff; border-color: #3b82f6; }
 
-        .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+        .board { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
         .room-col { border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 10px; background: rgba(0,0,0,0.2); }
         .room-col h3 { font-size: 15px; text-align: center; margin-bottom: 4px; color: #fff; }
         .room-col .room-loc { font-size: 11px; line-height: 1.4; text-align: center; color: #93c5fd; margin-bottom: 10px; padding: 0 2px; word-break: break-all; }
@@ -213,6 +213,7 @@
             <button data-catalogtab="classes" id="t-catClasses">班级管理</button>
             <button data-catalogtab="courses" id="t-catCourses">班级课程</button>
             <button data-catalogtab="teachers" id="t-catTeachers">老师管理</button>
+            <button data-catalogtab="rooms" id="t-catRooms">直播间设置</button>
         </div>
 
         <div id="cat-students">
@@ -300,6 +301,19 @@
             </div>
             <div id="catTeacherList"></div>
         </div>
+
+        <div id="cat-rooms" style="display:none">
+            <p style="font-size:13px;color:#94a3b8;margin-bottom:12px">可修改各直播间的现实地址、晚间是否开放，也可扩充新的直播间（编号用单个大写字母，如 D）。修改后看板与预约立即生效。</p>
+            <div class="form-grid" id="catRoomForm">
+                <input id="catRoomCode" maxlength="1" placeholder="编号（如 D）" style="width:120px;text-transform:uppercase">
+                <input id="catRoomLocation" maxlength="120" placeholder="现实地址（必填）">
+                <select id="catRoomNightClosed"><option value="0">全天开放</option><option value="1">19:00 后不开放</option></select>
+                <div class="form-actions">
+                    <button class="sm" id="catRoomAddBtn" onclick="addCatalogRoom()">扩充直播间</button>
+                </div>
+            </div>
+            <div id="catRoomList"></div>
+        </div>
     </div>
 
     <!-- 管理员申请 -->
@@ -380,6 +394,8 @@
             document.getElementById('cat-classes').style.display = sub === 'classes' ? 'block' : 'none';
             document.getElementById('cat-courses').style.display = sub === 'courses' ? 'block' : 'none';
             document.getElementById('cat-teachers').style.display = sub === 'teachers' ? 'block' : 'none';
+            document.getElementById('cat-rooms').style.display = sub === 'rooms' ? 'block' : 'none';
+            if (sub === 'rooms') loadCatalogRooms();
         };
     });
     document.querySelectorAll('.date-btn').forEach(b => { b.onclick = () => { document.querySelectorAll('.date-btn').forEach(x => x.classList.remove('on')); b.classList.add('on'); boardDate = dateFromKey(b.dataset.date); loadBoard(); }; });
@@ -495,8 +511,8 @@
             const filterEl = document.getElementById('catTeacherFilter'); if (filterEl) filterEl.innerHTML = teacherOpts;
             const formEl = document.getElementById('catCourseTeacher');
             if (formEl) formEl.innerHTML = '<option value="">无账号老师 / 不指派</option>' + teachers.map(t => '<option value="' + escapeHtml(t.teacherId) + '">' + escapeHtml(t.name) + '（' + escapeHtml(t.teacherId) + '）</option>').join('');
-            document.querySelectorAll('#catStudentForm input, #catStudentForm select, #catStudentForm button, #catClassForm input, #catClassForm button, #catCourseForm input, #catCourseForm select, #catCourseForm button, #catTeacherForm input, #catTeacherForm select, #catTeacherForm button').forEach(el => { el.disabled = !isSuper; });
-            loadCatalogStudents(); loadCatalogClasses(); loadCatalogCourses(); loadCatalogTeachers();
+            document.querySelectorAll('#catStudentForm input, #catStudentForm select, #catStudentForm button, #catClassForm input, #catClassForm button, #catCourseForm input, #catCourseForm select, #catCourseForm button, #catTeacherForm input, #catTeacherForm select, #catTeacherForm button, #catRoomForm input, #catRoomForm select, #catRoomForm button').forEach(el => { el.disabled = !isSuper; });
+            loadCatalogStudents(); loadCatalogClasses(); loadCatalogCourses(); loadCatalogTeachers(); loadCatalogRooms();
         } catch (e) { showToast('网络异常，课程数据加载失败', true); }
     }
 
@@ -586,6 +602,61 @@
         if (!confirm('确定删除学生「' + s.name + '」（' + studentNo + '）？\n已有预约或打分记录的学生无法删除，可改为禁用。')) return;
         try { await catalogApi('/api/admin/catalog/student/delete', { studentNo }); showToast('学生已删除'); await loadCatalog(); }
         catch (e) { showToast(e.message, true); }
+    }
+
+    // ---------- 直播间设置 ----------
+    let catalogRoomEditable = false;
+    async function loadCatalogRooms() {
+        const wrap = document.getElementById('catRoomList'); if (!wrap) return;
+        try {
+            const res = await fetch('/api/admin/rooms?t=' + Date.now());
+            const d = await res.json();
+            if (d.code !== 'OK') { wrap.innerHTML = '<div class="empty">' + escapeHtml(d.message || '加载失败') + '</div>'; return; }
+            catalogRoomEditable = !!d.isSuper;
+            const list = d.list || [];
+            if (list.length === 0) { wrap.innerHTML = '<div class="empty">暂无直播间，可在上方扩充</div>'; return; }
+            const dis = catalogRoomEditable ? '' : ' disabled';
+            wrap.innerHTML = list.map(x => {
+                const night = Number(x.night_closed) === 1, on = Number(x.enabled) === 1;
+                return '<div class="row-item" data-room="' + escapeHtml(x.room) + '" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.08)">'
+                    + '<b style="width:36px;text-align:center;font-size:16px">' + escapeHtml(x.room) + '</b>'
+                    + '<input class="roomLoc" value="' + escapeHtml(x.location || '') + '" maxlength="120" style="flex:1;min-width:200px" placeholder="现实地址"' + dis + '>'
+                    + '<select class="roomNight"' + dis + '><option value="0"' + (night ? '' : ' selected') + '>全天开放</option><option value="1"' + (night ? ' selected' : '') + '>19:00 后不开放</option></select>'
+                    + '<select class="roomEnabled"' + dis + '><option value="1"' + (on ? ' selected' : '') + '>启用</option><option value="0"' + (on ? '' : ' selected') + '>停用</option></select>'
+                    + '<button class="sm" onclick="saveCatalogRoom(\'' + escapeHtml(x.room) + '\')"' + dis + '>保存</button>'
+                    + '<button class="sm red" onclick="deleteCatalogRoom(\'' + escapeHtml(x.room) + '\')"' + dis + '>删除</button>'
+                    + '</div>';
+            }).join('');
+        } catch (e) { wrap.innerHTML = '<div class="empty">网络异常</div>'; }
+    }
+    async function saveCatalogRoom(room) {
+        const row = document.querySelector('.row-item[data-room="' + room + '"]'); if (!row) return;
+        const location = row.querySelector('.roomLoc').value.trim();
+        const nightClosed = row.querySelector('.roomNight').value === '1';
+        const enabled = row.querySelector('.roomEnabled').value === '1';
+        const res = await fetch('/api/admin/rooms/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room, location, nightClosed, enabled }) });
+        const d = await res.json();
+        alert(d.message || (d.code === 'OK' ? '已保存' : '保存失败'));
+        if (d.code === 'OK') loadCatalogRooms();
+    }
+    async function addCatalogRoom() {
+        const codeEl = document.getElementById('catRoomCode'), locEl = document.getElementById('catRoomLocation');
+        const room = (codeEl.value || '').trim().toUpperCase();
+        const location = (locEl.value || '').trim();
+        const nightClosed = document.getElementById('catRoomNightClosed').value === '1';
+        if (!room) return alert('请填写直播间编号');
+        if (!location) return alert('请填写现实地址');
+        const res = await fetch('/api/admin/rooms/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room, location, nightClosed }) });
+        const d = await res.json();
+        alert(d.message || (d.code === 'OK' ? '已扩充' : '扩充失败'));
+        if (d.code === 'OK') { codeEl.value = ''; locEl.value = ''; loadCatalogRooms(); }
+    }
+    async function deleteCatalogRoom(room) {
+        if (!confirm('确定删除直播间 ' + room + '？仅当该直播间没有未完成预约时才能删除，否则请改为停用。')) return;
+        const res = await fetch('/api/admin/rooms/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room }) });
+        const d = await res.json();
+        alert(d.message || '');
+        if (d.code === 'OK') loadCatalogRooms();
     }
 
     // ---------- 班级管理 ----------

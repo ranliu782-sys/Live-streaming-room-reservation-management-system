@@ -105,6 +105,18 @@ const REQUIRED_TABLES = [
                 UNIQUE KEY uk_class_name (name),
                 KEY idx_class_grade (grade)
               ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+    },
+    {
+        // 直播间配置：地址、晚间是否关闭、是否启用，均由管理员在线维护，可随时扩充新直播间
+        name: 'rooms',
+        ddl: `CREATE TABLE IF NOT EXISTS rooms (
+                room VARCHAR(8) PRIMARY KEY,
+                location VARCHAR(128) NOT NULL DEFAULT '',
+                night_closed TINYINT NOT NULL DEFAULT 0,
+                enabled TINYINT NOT NULL DEFAULT 1,
+                sort_order INT NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
     }
 ];
 
@@ -206,7 +218,7 @@ function dbErrorMessage(e) {
 }
 
 (async () => {
-    try { const conn = await pool.getConnection(); console.log('✅ MySQL 连接成功'); conn.release(); await ensureSchema(); await backfillCourseGroups(); await backfillClasses(); await backfillStudentGrades(); }
+    try { const conn = await pool.getConnection(); console.log('✅ MySQL 连接成功'); conn.release(); await ensureSchema(); await loadRooms(); await backfillCourseGroups(); await backfillClasses(); await backfillStudentGrades(); }
     catch (e) { console.error('❌ MySQL 连接失败：', e.message); }
 })();
 
@@ -936,18 +948,41 @@ app.post('/api/admin/catalog/student/delete', async (req, res) => {
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
 });
 
-const TIME_SLOTS = [{ start: '09:00', end: '09:40' }, { start: '09:50', end: '10:30' }, { start: '10:40', end: '11:20' }, { start: '12:00', end: '12:40' }, { start: '12:50', end: '13:30' }, { start: '14:00', end: '14:40' }, { start: '14:50', end: '15:30' }, { start: '15:40', end: '16:20' }, { start: '16:30', end: '17:10' }, { start: '17:20', end: '18:00' }, { start: '18:10', end: '18:50' }, { start: '19:00', end: '19:40' }];
-const ROOMS = ['A', 'B', 'C'];
-// 直播间对应的现实地址（看板列头标识用）
-const ROOM_LOCATIONS = {
-  A: '封龙书院计算机学院洽谈室',
-  B: '风情小镇10号楼1楼网安优选直播间直播位1',
-  C: '风情小镇10号楼1楼网安优选直播间直播位2'
-};
-// 直播间开放规则：A 晚上 19:00 及以后不开放；B、C 全天所有时段均可预约
-const NIGHT_CLOSED_ROOMS = ['A'];
+const TIME_SLOTS = [{ start: '08:00', end: '08:40' }, { start: '09:00', end: '09:40' }, { start: '09:50', end: '10:30' }, { start: '10:40', end: '11:20' }, { start: '12:00', end: '12:40' }, { start: '12:50', end: '13:30' }, { start: '14:00', end: '14:40' }, { start: '14:50', end: '15:30' }, { start: '15:40', end: '16:20' }, { start: '16:30', end: '17:10' }, { start: '17:20', end: '18:00' }, { start: '18:10', end: '18:50' }, { start: '19:00', end: '19:40' }];
+// 直播间配置改为数据库驱动（rooms 表），管理员可在线修改地址、晚间规则，也可随时扩充新直播间。
+// 默认值仅在 rooms 表为空时写入一次；之后以数据库为准，代码里的默认值不再覆盖管理员修改。
+const DEFAULT_ROOMS = [
+  { room: 'A', location: '封龙书院计算机学院洽谈室', night_closed: 1, sort_order: 1 },
+  { room: 'B', location: '风情小镇10号楼1楼网安优选直播间直播位1', night_closed: 0, sort_order: 2 },
+  { room: 'C', location: '风情小镇10号楼1楼网安优选直播间直播位2', night_closed: 0, sort_order: 3 },
+  { room: 'D', location: '封龙书院计算机学院洽谈室', night_closed: 0, sort_order: 4 }
+];
+let ROOM_LIST = [];   // 启用中的直播间，按 sort_order 排列
+let ROOM_MAP = {};    // room -> 配置
 const NIGHT_CLOSED_FROM = '19:00';
-const isSlotClosed = (room, start) => NIGHT_CLOSED_ROOMS.includes(room) && String(start) >= NIGHT_CLOSED_FROM;
+
+function applyRooms(rows) {
+  ROOM_MAP = {};
+  rows.forEach(r => { ROOM_MAP[r.room] = r; });
+  ROOM_LIST = rows.filter(r => Number(r.enabled) === 1);
+}
+async function loadRooms() {
+  try {
+    let [rows] = await pool.query('SELECT room, location, night_closed, enabled, sort_order FROM rooms ORDER BY sort_order ASC, room ASC');
+    if (rows.length === 0) {
+      for (const d of DEFAULT_ROOMS) {
+        await pool.query('INSERT IGNORE INTO rooms (room, location, night_closed, enabled, sort_order) VALUES (?,?,?,1,?)', [d.room, d.location, d.night_closed, d.sort_order]);
+      }
+      [rows] = await pool.query('SELECT room, location, night_closed, enabled, sort_order FROM rooms ORDER BY sort_order ASC, room ASC');
+      console.log('🛠 已初始化默认直播间 ' + DEFAULT_ROOMS.map(d => d.room).join('/'));
+    }
+    applyRooms(rows);
+  } catch (e) { console.error('⚠️ 直播间配置加载失败:', e.message); }
+}
+const activeRooms = () => ROOM_LIST.map(r => r.room);
+const roomLocation = room => (ROOM_MAP[room] && ROOM_MAP[room].location) || '';
+const isNightClosedRoom = room => !!(ROOM_MAP[room] && Number(ROOM_MAP[room].night_closed) === 1);
+const isSlotClosed = (room, start) => isNightClosedRoom(room) && String(start) >= NIGHT_CLOSED_FROM;
 // 预约日期范围：今天、明天、后天（共 3 天）
 const BOOKING_DAYS_AHEAD = 2;
 const dateKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -967,9 +1002,9 @@ app.get('/api/board', async (req, res) => {
         const [bookings] = await pool.query(sql, params);
         const map = {}; bookings.forEach(b => { map[b.room + '|' + b.st] = b; });
         const now = new Date(), today = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0'), nowMin = now.getHours() * 60 + now.getMinutes();
-        const board = ROOMS.map(room => ({ room, location: ROOM_LOCATIONS[room] || '', slots: TIME_SLOTS.map(s => {
+        const board = activeRooms().map(room => ({ room, location: roomLocation(room), slots: TIME_SLOTS.map(s => {
                 const b = map[room + '|' + s.start], [sh, sm] = s.start.split(':').map(Number), isPast = (date < today) || (date === today && (sh * 60 + sm) <= nowMin), closed = isSlotClosed(room, s.start);
-                return { room, location: ROOM_LOCATIONS[room] || '', startTime: s.start, endTime: s.end, status: (isPast || closed) ? 'unavailable' : (b ? 'booked' : 'available'), isPast, nightClosed: closed, booking: b ? { id: b.id, studentNo: b.student_no, studentName: b.student_name, className: b.class_name, course: b.course } : null };
+                return { room, location: roomLocation(room), startTime: s.start, endTime: s.end, status: (isPast || closed) ? 'unavailable' : (b ? 'booked' : 'available'), isPast, nightClosed: closed, booking: b ? { id: b.id, studentNo: b.student_no, studentName: b.student_name, className: b.class_name, course: b.course } : null };
             }) }));
         res.json({ code: 'OK', date, college, board });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
@@ -981,15 +1016,19 @@ app.get('/api/board', async (req, res) => {
 //   1) 单纯「被驳回」不构成限制——驳回只要求重新提交，不影响继续预约；
 //   2) 账号本身不再封禁（不写 is_banned），限制只针对预约动作，教师确认后立即解除。
 async function getSubmitRestrictions(studentNo) {
+    // 组长与组员都要受约束：只要本人参与的直播逾期未确认，就暂停其预约，
+    // 避免逾期学生借他人当组长、自己作为组员继续占用直播间。
     const [rows] = await pool.query(
         `SELECT id, room, date, DATE_FORMAT(start_time,'%H:%i') AS st, DATE_FORMAT(end_time,'%H:%i') AS et,
-                course, netdisk_url, upload_status, confirm_status, late_flag,
+                course, netdisk_url, upload_status, confirm_status, late_flag, student_no, student_name,
                 GREATEST(TIMESTAMPDIFF(DAY, CONCAT(date,' ',end_time), NOW()), 0) AS overdue_days
            FROM bookings
-          WHERE student_no = ? AND booking_status = 'booked'
+          WHERE booking_status = 'booked'
             AND late_flag = 1 AND confirm_status <> 'confirmed'
+            AND (student_no = ?
+                 OR (JSON_VALID(participants) AND JSON_CONTAINS(participants, JSON_OBJECT('studentNo', ?))))
           ORDER BY date DESC, start_time DESC`,
-        [studentNo]
+        [studentNo, studentNo]
     );
     return rows;
 }
@@ -998,19 +1037,25 @@ app.post('/api/booking/create', async (req, res) => {
     const { userId, room, date, startTime, course, members } = req.body;
     if (!userId || !room || !date || !startTime || !course || !members?.length) return res.status(400).json({ code: 'BAD_REQUEST', message: '请填写完整信息' });
     try {
-        if (!ROOMS.includes(String(room))) return res.status(400).json({ code: 'BAD_ROOM', message: '直播间不存在' });
+        if (!activeRooms().includes(String(room))) return res.status(400).json({ code: 'BAD_ROOM', message: '直播间不存在或已停用' });
         if (!allowedBookingDates().includes(String(date).slice(0, 10))) return res.status(400).json({ code: 'BAD_DATE', message: `只能预约今天、明天、后天（${allowedBookingDates().join(' / ')}）` });
-        if (isSlotClosed(room, startTime)) return res.status(400).json({ code: 'ROOM_CLOSED', message: `${room} 直播间 ${NIGHT_CLOSED_FROM} 以后不开放预约，请选择更早的时段或改约 ${ROOMS.filter(r => !NIGHT_CLOSED_ROOMS.includes(r)).join('、')} 直播间` });
+        if (isSlotClosed(room, startTime)) { const openRooms = activeRooms().filter(r => !isNightClosedRoom(r)); return res.status(400).json({ code: 'ROOM_CLOSED', message: `${room} 直播间 ${NIGHT_CLOSED_FROM} 以后不开放预约，请选择更早的时段${openRooms.length ? '或改约 ' + openRooms.join('、') + ' 直播间' : ''}` }); }
         const [stu] = await pool.query('SELECT name, college FROM students WHERE student_no=? AND status="active"', [userId]);
         if (stu.length === 0) return res.status(403).json({ code: 'STUDENT_NOT_FOUND', message: '学生账号异常或不存在' });
-        const blocks = await getSubmitRestrictions(userId);
-        if (blocks.length > 0) {
-            const msg = '您有超过 3 天才提交网盘链接的直播，预约功能已暂停，请等任课教师确认后再预约';
-            return res.status(403).json({ code: 'SUBMIT_RESTRICTED', message: msg, items: blocks });
-        }
-
         const cleanM = [];
         for (const m of members) { if (!m.studentNo || !m.name) continue; cleanM.push({ studentNo: m.studentNo.trim(), name: m.name.trim(), duty: (m.duty || '').trim() }); }
+
+        // 逾期限制必须覆盖「组长 + 全部组员」，否则逾期学生可以换个人当组长绕过
+        const checkNos = Array.from(new Set([userId, ...cleanM.map(m => m.studentNo)]));
+        for (const no of checkNos) {
+            const blocks = await getSubmitRestrictions(no);
+            if (blocks.length > 0) {
+                const hit = cleanM.find(m => m.studentNo === no);
+                const who = no === userId ? '您' : `组员${hit && hit.name ? '（' + hit.name + '）' : ''}`;
+                const msg = `${who}有超过 ${SUBMIT_GRACE_DAYS} 天才提交网盘链接的直播，需等任课教师确认后才能预约`;
+                return res.status(403).json({ code: 'SUBMIT_RESTRICTED', message: msg, items: blocks, studentNo: no });
+            }
+        }
 
         const conn = await pool.getConnection();
         try {
@@ -1038,9 +1083,13 @@ app.post('/api/booking/upload', async (req, res) => {
     try {
         const [rows] = await pool.query('SELECT * FROM bookings WHERE id=? AND student_no=? AND booking_status="booked"', [req.body.bookingId, req.body.userId]);
         if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '预约不存在' });
-        const wasLate = rows[0].late_flag === 1 || rows[0].upload_status === 'overdue';
+        // 逾期判定直接用「直播结束时间 + 宽限期」比较，不再依赖定时任务是否已打标。
+        // 否则在定时任务打标前（最多 1 分钟空档）提交，会被误判为准时提交而免于教师确认。
+        const endAt = new Date(String(rows[0].date).slice(0, 10) + 'T' + String(rows[0].end_time));
+        const overdueByTime = !isNaN(endAt.getTime()) && (Date.now() - endAt.getTime()) > SUBMIT_GRACE_DAYS * 86400000;
+        const wasLate = rows[0].late_flag === 1 || rows[0].upload_status === 'overdue' || overdueByTime;
         // 逾期标记一旦打上就保留，用于要求教师确认后才能恢复预约
-        await pool.query(`UPDATE bookings SET late_flag=IF(upload_status='overdue' OR late_flag=1,1,0), netdisk_url=?, uploaded_at=NOW(), upload_status='submitted', confirm_status='pending_confirm' WHERE id=?`, [req.body.netdiskUrl, req.body.bookingId]);
+        await pool.query(`UPDATE bookings SET late_flag=?, netdisk_url=?, uploaded_at=NOW(), upload_status='submitted', confirm_status='pending_confirm' WHERE id=?`, [wasLate ? 1 : 0, req.body.netdiskUrl, req.body.bookingId]);
         await pool.query(`UPDATE submit_reminders SET read_at=IFNULL(read_at,NOW()) WHERE booking_id=?`, [req.body.bookingId]);
         addLog(req, wasLate ? '逾期补交网盘' : '提交网盘', req.body.bookingId);
         res.json({ code: 'OK', message: wasLate ? '已提交，逾期提交需教师确认后才能继续预约' : '提交成功', late: wasLate });
@@ -1370,6 +1419,98 @@ app.post('/api/approver/review-change', async (req, res) => {
 });
 
 app.get('/api/quotes/random', async (req, res) => { try { const [rows] = await pool.query('SELECT content, author FROM quotes ORDER BY RAND() LIMIT 1'); res.json({ code: 'OK', quote: rows[0] || { content: '欢迎使用', author: '系统' } }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
+// ---------------- 管理员端：直播间设置（改地址 / 扩充 / 停用） ----------------
+app.get('/api/admin/rooms', async (req, res) => {
+    const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    try {
+        const [rows] = await pool.query('SELECT room, location, night_closed, enabled, sort_order FROM rooms ORDER BY sort_order ASC, room ASC');
+        res.json({ code: 'OK', isSuper: isSuperAdmin(adminId), nightClosedFrom: NIGHT_CLOSED_FROM, list: rows });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
+});
+
+app.post('/api/admin/rooms/save', async (req, res) => {
+    const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
+    const room = catalogText(req.body.room);
+    const location = catalogText(req.body.location);
+    const nightClosed = req.body.nightClosed ? 1 : 0;
+    const enabled = req.body.enabled === undefined ? 1 : (req.body.enabled ? 1 : 0);
+    if (!room) return res.status(400).json({ code: 'BAD_REQUEST', message: '直播间编号不能为空' });
+    if (location.length > 120) return res.status(400).json({ code: 'BAD_REQUEST', message: '地址不能超过 120 字' });
+    try {
+        const [ex] = await pool.query('SELECT room FROM rooms WHERE room=? LIMIT 1', [room]);
+        if (ex.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '直播间不存在' });
+        await pool.query('UPDATE rooms SET location=?, night_closed=?, enabled=? WHERE room=?', [location, nightClosed, enabled, room]);
+        await loadRooms();
+        addLog(req, '修改直播间', `${room} · ${location || '未填地址'}${nightClosed ? ' · 晚间关闭' : ''}${enabled ? '' : ' · 停用'}`);
+        res.json({ code: 'OK', message: '已保存' });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
+});
+
+app.post('/api/admin/rooms/add', async (req, res) => {
+    const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
+    const room = catalogText(req.body.room).toUpperCase();
+    const location = catalogText(req.body.location);
+    const nightClosed = req.body.nightClosed ? 1 : 0;
+    if (!/^[A-Z]$/.test(room)) return res.status(400).json({ code: 'BAD_REQUEST', message: '直播间编号请用单个大写字母，如 D' });
+    if (location.length > 120) return res.status(400).json({ code: 'BAD_REQUEST', message: '地址不能超过 120 字' });
+    try {
+        const [ex] = await pool.query('SELECT room FROM rooms WHERE room=? LIMIT 1', [room]);
+        if (ex.length > 0) return res.status(400).json({ code: 'DUPLICATED', message: `直播间 ${room} 已存在` });
+        const [mx] = await pool.query('SELECT IFNULL(MAX(sort_order),0) AS m FROM rooms');
+        await pool.query('INSERT INTO rooms (room, location, night_closed, enabled, sort_order) VALUES (?,?,?,1,?)', [room, location, nightClosed, Number(mx[0].m) + 1]);
+        await loadRooms();
+        addLog(req, '扩充直播间', `${room} · ${location || '未填地址'}${nightClosed ? ' · 晚间关闭' : ''}`);
+        res.json({ code: 'OK', message: `已扩充直播间 ${room}` });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
+});
+
+app.post('/api/admin/rooms/delete', async (req, res) => {
+    const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
+    const room = catalogText(req.body.room);
+    if (!room) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失' });
+    try {
+        const [used] = await pool.query(`SELECT COUNT(*) AS n FROM bookings WHERE room=? AND booking_status='booked'`, [room]);
+        if (Number(used[0].n) > 0) return res.status(400).json({ code: 'IN_USE', message: `直播间 ${room} 还有 ${used[0].n} 条未完成预约，不能删除，可改为停用` });
+        await pool.query('DELETE FROM rooms WHERE room=?', [room]);
+        await loadRooms();
+        addLog(req, '删除直播间', room);
+        res.json({ code: 'OK', message: '已删除' });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
+});
+
+// ---------------- 数据库备份下载（供本机每天定时拉取，使用专用令牌，不走登录） ----------------
+const BACKUP_DIR = 'C:/deploy/backup';
+function readBackupToken() {
+    try { const f = path.join(__dirname, '.backup-token'); if (fs.existsSync(f)) return String(fs.readFileSync(f, 'utf8')).trim(); } catch (e) { }
+    return '';
+}
+function tokenOk(req) {
+    const t = readBackupToken();
+    return !!t && String(req.query.token || '') === t;
+}
+function listBackups() {
+    if (!fs.existsSync(BACKUP_DIR)) return [];
+    return fs.readdirSync(BACKUP_DIR).filter(f => f.toLowerCase().endsWith('.zip'))
+        .map(f => { const st = fs.statSync(path.join(BACKUP_DIR, f)); return { name: f, size: st.size, time: st.mtime.toISOString(), mtimeMs: st.mtimeMs }; })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+app.get('/api/backup/list', (req, res) => {
+    if (!tokenOk(req)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    try { res.json({ code: 'OK', list: listBackups().map(({ name, size, time }) => ({ name, size, time })) }); }
+    catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
+app.get('/api/backup/latest', (req, res) => {
+    if (!tokenOk(req)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+    try {
+        const list = listBackups();
+        if (list.length === 0) return res.status(404).json({ code: 'NO_BACKUP', message: '服务器暂无备份' });
+        res.download(path.join(BACKUP_DIR, list[0].name), list[0].name);
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
+
 app.get('/api/admin/quotes', async (req, res) => { if (!getAdminIdFromReq(req)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' }); try { const [rows] = await pool.query('SELECT * FROM quotes ORDER BY id DESC'); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
 app.post('/api/admin/quotes/add', async (req, res) => { if (!getAdminIdFromReq(req)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' }); const content = String(req.body.content || '').trim(); if (!content) return res.status(400).json({ code: 'BAD_REQUEST', message: '内容不能为空' }); try { await pool.query('INSERT INTO quotes (content, author) VALUES (?, ?)', [content, String(req.body.author || '佚名')]); notifyQuoteUpdate(); res.json({ code: 'OK', message: '添加成功' }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
 app.post('/api/admin/quotes/delete', async (req, res) => { if (!getAdminIdFromReq(req)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' }); try { await pool.query('DELETE FROM quotes WHERE id = ?', [req.body.id]); notifyQuoteUpdate(); res.json({ code: 'OK', message: '删除成功' }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
