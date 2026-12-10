@@ -39,6 +39,30 @@ const COOKIE_MAX_AGE = 12 * 3600 * 1000; // 会话有效期由 7 天缩短为 12
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json());
 app.use(cookieParser(COOKIE_SECRET));
+
+// ---------------- 身份校验（防 IDOR 越权） ----------------
+// 所有涉及个人数据的接口一律以登录 cookie 中的 role/id 为准，
+// 不再信任请求 body/query 里传来的 userId、teacherId，避免改个学号就能看/改别人的数据。
+function sessionOf(req) {
+    const t = req.signedCookies && req.signedCookies[COOKIE_NAME];
+    if (!t) return null;
+    try {
+        const d = JSON.parse(Buffer.from(t, 'base64').toString('utf8'));
+        return (d && d.role && d.id) ? { role: String(d.role), id: String(d.id) } : null;
+    } catch (e) { return null; }
+}
+function studentIdOrReject(req, res) {
+    const s = sessionOf(req);
+    if (!s) { res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' }); return null; }
+    if (s.role !== 'student') { res.status(403).json({ code: 'FORBIDDEN', message: '仅限学生账号操作' }); return null; }
+    return s.id;
+}
+function teacherIdOrReject(req, res) {
+    const s = sessionOf(req);
+    if (!s) { res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' }); return null; }
+    if (s.role !== 'teacher') { res.status(403).json({ code: 'FORBIDDEN', message: '仅限教师账号操作' }); return null; }
+    return s.id;
+}
 app.use(express.static(path.join(__dirname, 'public'), {
     maxAge: '1d',
     setHeaders: (res, filePath) => {
@@ -991,10 +1015,25 @@ const allowedBookingDates = () => Array.from({ length: BOOKING_DAYS_AHEAD + 1 },
 const parseMembers = r => { if (!r) return []; try { return JSON.parse(r); } catch (e) { return []; } };
 
 app.get('/api/courses', async (req, res) => { try { const [rows] = await pool.query("SELECT c.id, c.name, c.teacher_id, COALESCE(t.name, NULLIF(c.teacher_name,'None')) AS teacher_name, IFNULL(c.class_name,'') AS class_name, IFNULL(c.grade,'') AS grade FROM courses c LEFT JOIN teachers t ON c.teacher_id = t.teacher_id ORDER BY c.grade DESC, c.class_name ASC, c.id ASC"); res.json({ code: 'OK', courses: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
-app.get('/api/student-lookup', async (req, res) => { try { const [rows] = await pool.query('SELECT student_no, name, college, class_name, status FROM students WHERE student_no=? LIMIT 1', [req.query.no]); if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '学号不存在' }); res.json({ code: 'OK', student: rows[0] }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
+app.get('/api/student-lookup', async (req, res) => {
+    // 需登录后才能查询学号信息，避免未登录被批量枚举学生名单
+    if (!sessionOf(req)) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
+    try { const [rows] = await pool.query('SELECT student_no, name, college, class_name, status FROM students WHERE student_no=? LIMIT 1', [req.query.no]); if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '学号不存在' }); res.json({ code: 'OK', student: rows[0] }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
 
 app.get('/api/board', async (req, res) => {
     const { college, date, teacherId } = req.query; if (!college || !date) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失' });
+    const s = sessionOf(req);
+    if (!s) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
+    if (s.role !== 'admin') {
+        const cfg = ROLES[s.role];
+        if (!cfg) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
+        try {
+            const [u] = await pool.query(`SELECT college FROM ${cfg.table} WHERE ${cfg.idField}=? LIMIT 1`, [s.id]);
+            if (!u.length) return res.status(403).json({ code: 'FORBIDDEN', message: '账号异常' });
+            if (String(u[0].college || '') !== String(college)) return res.status(403).json({ code: 'FORBIDDEN', message: '只能查看本学院的直播间看板' });
+        } catch (e) { return res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+    }
     try {
         let sql = `SELECT b.id, b.room, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, s.class_name, b.course FROM bookings b LEFT JOIN students s ON b.student_no = s.student_no LEFT JOIN courses c ON b.course = c.name WHERE b.college=? AND b.date=? AND b.booking_status='booked'`;
         const params = [college, date];
@@ -1034,8 +1073,9 @@ async function getSubmitRestrictions(studentNo) {
 }
 
 app.post('/api/booking/create', async (req, res) => {
-    const { userId, room, date, startTime, course, members } = req.body;
-    if (!userId || !room || !date || !startTime || !course || !members?.length) return res.status(400).json({ code: 'BAD_REQUEST', message: '请填写完整信息' });
+    const { room, date, startTime, course, members } = req.body;
+    const userId = studentIdOrReject(req, res); if (!userId) return;
+    if (!room || !date || !startTime || !course || !members?.length) return res.status(400).json({ code: 'BAD_REQUEST', message: '请填写完整信息' });
     try {
         if (!activeRooms().includes(String(room))) return res.status(400).json({ code: 'BAD_ROOM', message: '直播间不存在或已停用' });
         if (!allowedBookingDates().includes(String(date).slice(0, 10))) return res.status(400).json({ code: 'BAD_DATE', message: `只能预约今天、明天、后天（${allowedBookingDates().join(' / ')}）` });
@@ -1071,8 +1111,9 @@ app.post('/api/booking/create', async (req, res) => {
 });
 
 app.post('/api/booking/cancel', async (req, res) => {
+    const userId = studentIdOrReject(req, res); if (!userId) return;
     try {
-        const [rows] = await pool.query('SELECT * FROM bookings WHERE id=? AND student_no=? AND booking_status="booked"', [req.body.bookingId, req.body.userId]);
+        const [rows] = await pool.query('SELECT * FROM bookings WHERE id=? AND student_no=? AND booking_status="booked"', [req.body.bookingId, userId]);
         if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '预约不存在' });
         const b = rows[0], st = new Date(b.date + 'T' + b.start_time); if ((st - new Date()) / 60000 <= 120) return res.status(400).json({ code: 'TOO_LATE', message: '距开始不足2小时' });
         await pool.query('UPDATE bookings SET booking_status="cancelled" WHERE id=?', [b.id]); addLog(req, '取消预约', b.id); res.json({ code: 'OK', message: '已取消' });
@@ -1080,8 +1121,9 @@ app.post('/api/booking/cancel', async (req, res) => {
 });
 
 app.post('/api/booking/upload', async (req, res) => {
+    const userId = studentIdOrReject(req, res); if (!userId) return;
     try {
-        const [rows] = await pool.query('SELECT * FROM bookings WHERE id=? AND student_no=? AND booking_status="booked"', [req.body.bookingId, req.body.userId]);
+        const [rows] = await pool.query('SELECT * FROM bookings WHERE id=? AND student_no=? AND booking_status="booked"', [req.body.bookingId, userId]);
         if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '预约不存在' });
         // 逾期判定直接用「直播结束时间 + 宽限期」比较，不再依赖定时任务是否已打标。
         // 否则在定时任务打标前（最多 1 分钟空档）提交，会被误判为准时提交而免于教师确认。
@@ -1097,6 +1139,7 @@ app.post('/api/booking/upload', async (req, res) => {
 });
 
 app.get('/api/booking/my', async (req, res) => {
+    const userId = studentIdOrReject(req, res); if (!userId) return;
     try {
         const sql = `
             SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, DATE_FORMAT(b.end_time,'%H:%i') AS et,
@@ -1108,7 +1151,7 @@ app.get('/api/booking/my', async (req, res) => {
             WHERE b.student_no = ? OR JSON_CONTAINS(b.participants, JSON_OBJECT('studentNo', ?))
             ORDER BY b.date DESC, b.start_time DESC
         `;
-        const [rows] = await pool.query(sql, [req.query.userId, req.query.userId]);
+        const [rows] = await pool.query(sql, [userId, userId]);
         for (const b of rows) {
             b.members = parseMembers(b.participants);
             const [gs] = await pool.query(`SELECT student_no, score, comment FROM group_scores WHERE booking_id=?`, [b.id]);
@@ -1121,8 +1164,7 @@ app.get('/api/booking/my', async (req, res) => {
 
 // 学生端：查询当前的预约限制与未读教师提醒
 app.get('/api/student/restriction', async (req, res) => {
-    const userId = req.query.userId;
-    if (!userId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少学号' });
+    const userId = studentIdOrReject(req, res); if (!userId) return;
     try {
         const items = await getSubmitRestrictions(userId);
         const [reminders] = await pool.query(
@@ -1136,37 +1178,68 @@ app.get('/api/student/restriction', async (req, res) => {
 
 // 学生端：标记提醒为已读
 app.post('/api/student/reminders/read', async (req, res) => {
+    const userId = studentIdOrReject(req, res); if (!userId) return;
     try {
-        await pool.query(`UPDATE submit_reminders SET read_at=IFNULL(read_at,NOW()) WHERE student_no=?`, [req.body.userId]);
+        await pool.query(`UPDATE submit_reminders SET read_at=IFNULL(read_at,NOW()) WHERE student_no=?`, [userId]);
         res.json({ code: 'OK' });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
 app.get('/api/booking/detail/:id', async (req, res) => {
-    try { const [rows] = await pool.query(`SELECT *, DATE_FORMAT(start_time,'%H:%i') AS st, DATE_FORMAT(end_time,'%H:%i') AS et FROM bookings WHERE id=?`, [req.params.id]); if (!rows.length) return res.status(404).json({ code: 'NOT_FOUND', message: '不存在' }); res.json({ code: 'OK', booking: { ...rows[0], members: parseMembers(rows[0].participants) } }); }
+    const s = sessionOf(req);
+    if (!s) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
+    try {
+        const [rows] = await pool.query(`SELECT *, DATE_FORMAT(start_time,'%H:%i') AS st, DATE_FORMAT(end_time,'%H:%i') AS et FROM bookings WHERE id=?`, [req.params.id]);
+        if (!rows.length) return res.status(404).json({ code: 'NOT_FOUND', message: '不存在' });
+        const b = rows[0], members = parseMembers(b.participants);
+        let allowed = String(b.student_no) === s.id || members.some(m => String(m.studentNo) === s.id);
+        if (!allowed && s.role === 'admin') allowed = true;
+        if (!allowed && s.role === 'teacher') {
+            const [c] = await pool.query('SELECT teacher_id FROM courses WHERE name=? LIMIT 1', [b.course]);
+            allowed = c.length > 0 && String(c[0].teacher_id) === s.id;
+        }
+        if (!allowed) return res.status(403).json({ code: 'FORBIDDEN', message: '无权查看该预约' });
+        res.json({ code: 'OK', booking: { ...b, members } });
+    }
     catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
-app.post('/api/booking/pre-submit-apply', async (req, res) => { try { await pool.query(`INSERT INTO pre_submit_requests (booking_id, student_no, reason) VALUES (?,?,?)`, [req.body.bookingId, req.body.userId, req.body.reason]); res.json({ code: 'OK', message: '申请已提交' }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
-
-app.get('/api/teacher/pre-submit-pending', async (req, res) => {
-    if (!req.query.teacherId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少教师ID' });
-    try { const [rows] = await pool.query(`SELECT r.*, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.course FROM pre_submit_requests r JOIN bookings b ON r.booking_id = b.id JOIN courses c ON b.course = c.name WHERE r.status='pending' AND c.teacher_id = ?`, [req.query.teacherId]); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+app.post('/api/booking/pre-submit-apply', async (req, res) => {
+    const userId = studentIdOrReject(req, res); if (!userId) return;
+    try {
+        const [own] = await pool.query('SELECT id FROM bookings WHERE id=? AND student_no=? LIMIT 1', [req.body.bookingId, userId]);
+        if (!own.length) return res.status(403).json({ code: 'FORBIDDEN', message: '只能为自己的预约提交申请' });
+        await pool.query(`INSERT INTO pre_submit_requests (booking_id, student_no, reason) VALUES (?,?,?)`, [req.body.bookingId, userId, req.body.reason]);
+        res.json({ code: 'OK', message: '申请已提交' });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
-app.post('/api/teacher/pre-submit-review', async (req, res) => { try { await pool.query(`UPDATE pre_submit_requests SET status=?, review_comment=?, review_at=NOW() WHERE id=?`, [req.body.action === 'approve' ? 'approved' : 'rejected', req.body.comment || '', req.body.requestId]); res.json({ code: 'OK', message: '审批完成' }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
+app.get('/api/teacher/pre-submit-pending', async (req, res) => {
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
+    try { const [rows] = await pool.query(`SELECT r.*, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.course FROM pre_submit_requests r JOIN bookings b ON r.booking_id = b.id JOIN courses c ON b.course = c.name WHERE r.status='pending' AND c.teacher_id = ?`, [teacherId]); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
+
+app.post('/api/teacher/pre-submit-review', async (req, res) => {
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
+    try {
+        const [own] = await pool.query(`SELECT r.id FROM pre_submit_requests r JOIN bookings b ON r.booking_id=b.id JOIN courses c ON b.course=c.name WHERE r.id=? AND c.teacher_id=? LIMIT 1`, [req.body.requestId, teacherId]);
+        if (!own.length) return res.status(403).json({ code: 'FORBIDDEN', message: '无权审批该申请' });
+        await pool.query(`UPDATE pre_submit_requests SET status=?, review_comment=?, review_at=NOW() WHERE id=?`, [req.body.action === 'approve' ? 'approved' : 'rejected', req.body.comment || '', req.body.requestId]);
+        res.json({ code: 'OK', message: '审批完成' });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
 
 app.get('/api/teacher/pending-confirm', async (req, res) => {
-    if (!req.query.teacherId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少教师ID' });
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     try {
-        const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.netdisk_url, b.uploaded_at, b.participants, b.upload_status, b.confirm_status, b.late_flag, GREATEST(TIMESTAMPDIFF(DAY, CONCAT(b.date,' ',b.end_time), NOW()), 0) AS overdue_days FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.booking_status='booked' AND ((b.upload_status='submitted' AND b.confirm_status='pending_confirm') OR (b.upload_status='overdue' AND b.confirm_status <> 'confirmed'))`, [req.query.teacherId]);
+        const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.netdisk_url, b.uploaded_at, b.participants, b.upload_status, b.confirm_status, b.late_flag, GREATEST(TIMESTAMPDIFF(DAY, CONCAT(b.date,' ',b.end_time), NOW()), 0) AS overdue_days FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.booking_status='booked' AND ((b.upload_status='submitted' AND b.confirm_status='pending_confirm') OR (b.upload_status='overdue' AND b.confirm_status <> 'confirmed'))`, [teacherId]);
         rows.forEach(b => b.members = parseMembers(b.participants)); res.json({ code: 'OK', list: rows });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
 // 教师端：催交提醒列表（直播结束超过 3 天仍未提交、且教师尚未确认的预约）
 app.get('/api/teacher/remind-list', async (req, res) => {
-    if (!req.query.teacherId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少教师ID' });
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     try {
         const [rows] = await pool.query(
             `SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, DATE_FORMAT(b.end_time,'%H:%i') AS et,
@@ -1177,18 +1250,23 @@ app.get('/api/teacher/remind-list', async (req, res) => {
                FROM bookings b JOIN courses c ON b.course = c.name
               WHERE c.teacher_id = ? AND b.booking_status = 'booked' AND b.confirm_status <> 'confirmed'
                 AND (b.late_flag = 1 OR b.upload_status = 'overdue' OR b.confirm_status = 'rejected')
-              ORDER BY b.date DESC, b.start_time DESC`, [req.query.teacherId]);
+              ORDER BY b.date DESC, b.start_time DESC`, [teacherId]);
         res.json({ code: 'OK', list: rows });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
 // 教师端：发送催交提醒（学生端下次进入会弹出提示）
 app.post('/api/teacher/remind-submit', async (req, res) => {
-    const { bookingId, teacherId, content } = req.body;
+    const { bookingId, content } = req.body;
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     if (!bookingId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少预约ID' });
     try {
-        const [b] = await pool.query('SELECT id, student_no, room, date FROM bookings WHERE id=?', [bookingId]);
+        const [b] = await pool.query('SELECT id, student_no, room, date, course FROM bookings WHERE id=?', [bookingId]);
         if (!b.length) return res.status(404).json({ code: 'NOT_FOUND', message: '预约不存在' });
+        const [own] = await pool.query('SELECT teacher_id FROM courses WHERE name=? LIMIT 1', [b[0].course]);
+        if (own.length > 0 && own[0].teacher_id && String(own[0].teacher_id) !== teacherId) {
+            return res.status(403).json({ code: 'FORBIDDEN', message: '只能提醒自己课程的预约' });
+        }
         const [t] = await pool.query('SELECT name FROM teachers WHERE teacher_id=?', [teacherId]);
         const teacherName = (t[0] && t[0].name) || '任课教师';
         const msg = (content && String(content).trim()) || `您的直播（${b[0].date} 直播间${b[0].room}）已超过 ${SUBMIT_GRACE_DAYS} 天未提交网盘链接，请尽快提交，逾期将无法继续预约直播间。`;
@@ -1201,10 +1279,15 @@ app.post('/api/teacher/remind-submit', async (req, res) => {
 // 教师端：确认 / 驳回网盘链接
 // 确认后该预约不再限制学生继续预约；驳回不再封禁账号，只需重新提交并等待确认
 app.post('/api/teacher/confirm', async (req, res) => {
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     try {
         const [rows] = await pool.query('SELECT * FROM bookings WHERE id=?', [req.body.bookingId]);
         if (!rows.length) return res.status(404).json({ code: 'NOT_FOUND', message: '预约不存在' });
         const b = rows[0];
+        const [own] = await pool.query('SELECT teacher_id FROM courses WHERE name=? LIMIT 1', [b.course]);
+        if (own.length > 0 && own[0].teacher_id && String(own[0].teacher_id) !== teacherId) {
+            return res.status(403).json({ code: 'FORBIDDEN', message: '只能确认自己课程的预约' });
+        }
         if (req.body.action === 'confirm') {
             const nextUpload = (!b.netdisk_url && (b.upload_status === 'overdue' || b.upload_status === 'pending_upload' || b.upload_status === 'pending_live')) ? 'submitted' : b.upload_status;
             await pool.query(`UPDATE bookings SET confirm_status='confirmed', is_banned=0, confirmed_at=NOW(), upload_status=? WHERE id=?`, [nextUpload, b.id]);
@@ -1220,11 +1303,12 @@ app.post('/api/teacher/confirm', async (req, res) => {
 });
 
 app.get('/api/teacher/pending-score', async (req, res) => {
-    if (!req.query.teacherId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少教师ID' });
-    try { const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.netdisk_url, b.participants FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.booking_status='booked' AND b.confirm_status='confirmed' AND b.review_status='pending'`, [req.query.teacherId]); rows.forEach(b => b.members = parseMembers(b.participants)); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
+    try { const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.netdisk_url, b.participants FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.booking_status='booked' AND b.confirm_status='confirmed' AND b.review_status='pending'`, [teacherId]); rows.forEach(b => b.members = parseMembers(b.participants)); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
 app.post('/api/teacher/score', async (req, res) => {
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     const bookingId = String(req.body.bookingId || '').trim();
     const scores = Array.isArray(req.body.scores) ? req.body.scores : [];
     if (!bookingId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少预约ID' });
@@ -1238,7 +1322,7 @@ app.post('/api/teacher/score', async (req, res) => {
         const members = parseMembers(bk[0].participants), key = x => String(x == null ? '' : x).trim();
         // 校验：只有该课程的主讲教师才能打分（课程未绑定教师时不做限制）
         const [own] = await conn.query('SELECT teacher_id FROM courses WHERE name=? LIMIT 1', [bk[0].course]);
-        if (own.length > 0 && own[0].teacher_id && req.body.teacherId && String(own[0].teacher_id) !== String(req.body.teacherId)) {
+        if (own.length > 0 && own[0].teacher_id && String(own[0].teacher_id) !== teacherId) {
             await conn.rollback(); return res.status(403).json({ code: 'FORBIDDEN', message: '只有该课程的主讲教师可以打分' });
         }
         await conn.query('DELETE FROM group_scores WHERE booking_id=?', [bookingId]);
@@ -1254,37 +1338,45 @@ app.post('/api/teacher/score', async (req, res) => {
         if (saved === 0) { await conn.rollback(); return res.status(400).json({ code: 'NO_VALID_SCORE', message: '打分数据与组员不匹配，请刷新后重试' }); }
         // 平均分按“实际保存成功的分数”计算，避免个别无效分数拉低均分
         const avg = Math.round(sum / saved);
-        await conn.query(`UPDATE bookings SET score=?, teacher_id=?, review_status='completed', scored_at=NOW() WHERE id=?`, [avg, req.body.teacherId || null, bookingId]);
+        await conn.query(`UPDATE bookings SET score=?, teacher_id=?, review_status='completed', scored_at=NOW() WHERE id=?`, [avg, teacherId, bookingId]);
         await conn.commit(); res.json({ code: 'OK', message: '打分成功' });
     } catch (e) { await conn.rollback(); console.error('❌ 打分失败：', e.sqlMessage || e.message); res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); } finally { conn.release(); }
 });
 
 app.get('/api/teacher/scored', async (req, res) => {
-    if (!req.query.teacherId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少教师ID' });
-    try { const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.score, b.scored_at, b.participants FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.review_status='completed'`, [req.query.teacherId]); for (const b of rows) { const [gs] = await pool.query(`SELECT * FROM group_scores WHERE booking_id=?`, [b.id]); b.scores = gs; } res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
+    try { const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.score, b.scored_at, b.participants FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.review_status='completed'`, [teacherId]); for (const b of rows) { const [gs] = await pool.query(`SELECT * FROM group_scores WHERE booking_id=?`, [b.id]); b.scores = gs; } res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
 app.post('/api/teacher/score-change-apply', async (req, res) => {
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     try {
         const bookingId = String(req.body.bookingId).trim();
         const studentNo = String(req.body.studentNo).trim();
+        const [own] = await pool.query(`SELECT c.teacher_id FROM bookings b JOIN courses c ON b.course=c.name WHERE b.id=? LIMIT 1`, [bookingId]);
+        if (!own.length || (own[0].teacher_id && String(own[0].teacher_id) !== teacherId)) {
+            return res.status(403).json({ code: 'FORBIDDEN', message: '只能为自己课程的预约申请改分' });
+        }
         const [scoreRows] = await pool.query('SELECT score, student_name FROM group_scores WHERE booking_id=? AND student_no=?', [bookingId, studentNo]);
         let oldScore = scoreRows.length > 0 ? scoreRows[0].score : null;
         let sName = scoreRows.length > 0 ? scoreRows[0].student_name : req.body.studentNo;
 
-        await pool.query(`INSERT INTO score_change_requests (booking_id, student_no, student_name, old_score, new_score, new_comment, reason, apply_teacher_id) VALUES (?,?,?,?,?,?,?,?)`, [bookingId, studentNo, sName, oldScore, req.body.newScore, req.body.newComment, req.body.reason, req.body.teacherId]);
+        await pool.query(`INSERT INTO score_change_requests (booking_id, student_no, student_name, old_score, new_score, new_comment, reason, apply_teacher_id) VALUES (?,?,?,?,?,?,?,?)`, [bookingId, studentNo, sName, oldScore, req.body.newScore, req.body.newComment, req.body.reason, teacherId]);
         res.json({ code: 'OK', message: '申请已提交' });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
-app.get('/api/teacher/score-change-list', async (req, res) => { try { const [rows] = await pool.query(`SELECT * FROM score_change_requests WHERE apply_teacher_id=?`, [req.query.teacherId]); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
+app.get('/api/teacher/score-change-list', async (req, res) => {
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
+    try { const [rows] = await pool.query(`SELECT * FROM score_change_requests WHERE apply_teacher_id=?`, [teacherId]); res.json({ code: 'OK', list: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
 
 // 教师端：从未直播过的学生（本院在册学生中，bookings 无任何 booked 预约记录）
 // 支持按班级关键字模糊搜索；学院按 teacherId 从服务端查，不信任前端传入
 app.get('/api/teacher/never-booked', async (req, res) => {
-    if (!req.query.teacherId) return res.status(400).json({ code: 'BAD_REQUEST', message: '缺少教师ID' });
+    const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     try {
-        const [tRows] = await pool.query('SELECT college FROM teachers WHERE teacher_id=? LIMIT 1', [req.query.teacherId]);
+        const [tRows] = await pool.query('SELECT college FROM teachers WHERE teacher_id=? LIMIT 1', [teacherId]);
         if (tRows.length === 0) return res.status(403).json({ code: 'TEACHER_NOT_FOUND', message: '教师账号异常' });
         const college = tRows[0].college || '';
         const kw = String(req.query.class || '').trim();
@@ -1309,13 +1401,23 @@ app.get('/api/teacher/never-booked', async (req, res) => {
 });
 
 app.get('/api/approver/pending-changes', async (req, res) => {
+    const s = sessionOf(req);
+    if (!s) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
+    if (!['dean', 'director', 'admin'].includes(s.role)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
     try {
+        let college = String(req.query.college || '');
+        if (s.role !== 'admin') {
+            const cfg = ROLES[s.role];
+            const [u] = await pool.query(`SELECT college FROM ${cfg.table} WHERE ${cfg.idField}=? LIMIT 1`, [s.id]);
+            if (!u.length) return res.status(403).json({ code: 'FORBIDDEN', message: '账号异常' });
+            college = String(u[0].college || '');
+        }
         const [reqs] = await pool.query(`
             SELECT r.*, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st
             FROM score_change_requests r
                      INNER JOIN bookings b ON TRIM(r.booking_id) = TRIM(b.id)
             WHERE r.status = 'pending' AND b.college = ?
-        `, [req.query.college]);
+        `, [college]);
 
         for (let r of reqs) {
             if (!r.student_name || r.old_score === null) {
@@ -1337,13 +1439,23 @@ app.get('/api/approver/pending-changes', async (req, res) => {
 });
 
 app.get('/api/approver/all-changes', async (req, res) => {
+    const s = sessionOf(req);
+    if (!s) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
+    if (!['dean', 'director', 'admin'].includes(s.role)) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
     try {
+        let college = String(req.query.college || '');
+        if (s.role !== 'admin') {
+            const cfg = ROLES[s.role];
+            const [u] = await pool.query(`SELECT college FROM ${cfg.table} WHERE ${cfg.idField}=? LIMIT 1`, [s.id]);
+            if (!u.length) return res.status(403).json({ code: 'FORBIDDEN', message: '账号异常' });
+            college = String(u[0].college || '');
+        }
         const [reqs] = await pool.query(`
             SELECT r.*, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st
             FROM score_change_requests r
                      INNER JOIN bookings b ON TRIM(r.booking_id) = TRIM(b.id)
             WHERE r.status != 'pending' AND b.college = ?
-        `, [req.query.college]);
+        `, [college]);
 
         for (let r of reqs) {
             if (!r.student_name || r.old_score === null) {
