@@ -79,7 +79,7 @@
             const col = document.createElement('div'); col.className = 'room-col'; col.innerHTML = '<h3>直播间 ' + roomData.room + '</h3>' + (roomData.location ? '<div class="room-loc" title="' + escapeHtml(roomData.location) + '">📍 ' + escapeHtml(roomData.location) + '</div>' : '');
             roomData.slots.forEach(slot => {
                 const div = document.createElement('div'); let cls, statusText;
-                if (slot.status === 'available') { cls = 'available'; statusText = '空闲'; } else if (slot.status === 'booked') { cls = 'booked'; statusText = '已被约 · ' + slot.booking.studentName; } else { cls = 'unavailable'; statusText = slot.nightClosed ? '夜间不开放' : '不可预约'; }
+                if (slot.status === 'closed') { cls = 'unavailable'; statusText = '未开放'; } else if (slot.status === 'available') { cls = 'available'; statusText = '空闲'; } else if (slot.status === 'booked') { cls = 'booked'; statusText = '已被约 · ' + slot.booking.studentName; } else { cls = 'unavailable'; statusText = slot.nightClosed ? '夜间不开放' : '不可预约'; }
                 div.className = 'slot ' + cls; div.innerHTML = '<div class="time">' + slot.startTime + ' - ' + slot.endTime + '</div><div class="status">' + statusText + '</div>'; col.appendChild(div);
             });
             wrap.appendChild(col);

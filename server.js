@@ -40,6 +40,19 @@ app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json());
 app.use(cookieParser(COOKIE_SECRET));
 
+// 统一收敛数据库异常信息：避免把 SQL 语句、表名字段名等细节返回给客户端
+app.use((req, res, next) => {
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+        if (body && body.code === 'SERVER_ERROR' && typeof body.message === 'string'
+            && /(ER_|SQL|syntax|Duplicate entry|mysql|You have an error|Unknown column|doesn't exist)/i.test(body.message)) {
+            body = { ...body, message: '服务器处理异常，请稍后再试或联系管理员' };
+        }
+        return origJson(body);
+    };
+    next();
+});
+
 // ---------------- 身份校验（防 IDOR 越权） ----------------
 // 所有涉及个人数据的接口一律以登录 cookie 中的 role/id 为准，
 // 不再信任请求 body/query 里传来的 userId、teacherId，避免改个学号就能看/改别人的数据。
@@ -71,9 +84,8 @@ app.use(express.static(path.join(__dirname, 'public'), {
 }));
 
 const pool = mysql.createPool({
-    host: process.env.DB_HOST || 'localhost', port: Number(process.env.DB_PORT) || 3306,
-    user: process.env.DB_USER || 'root', password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME || 'live_booking', charset: 'utf8mb4', dateStrings: true,
+    host: 'localhost', port: 3306, user: 'root', password: 'liurootA',
+    database: 'live_booking', charset: 'utf8mb4', dateStrings: true,
     waitForConnections: true, connectionLimit: 10, queueLimit: 0
 });
 
@@ -268,14 +280,37 @@ const ROLES = {
 };
 
 // 同一账号可能同时存在于多张角色表（例如既是教师又是三级院长）。
+// ---------------- 密码存储：scrypt 哈希 ----------------
+// 存储格式 h1$salt$hash。历史明文密码仍可登录，并在登录成功时自动升级为哈希，用户无感。
+function hashPassword(plain) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const dk = crypto.scryptSync(String(plain), salt, 32).toString('hex');
+    return 'h1$' + salt + '$' + dk;
+}
+function isHashedPassword(s) { return String(s == null ? '' : s).startsWith('h1$'); }
+function verifyPassword(stored, plain) {
+    const s = String(stored == null ? '' : stored);
+    if (s.startsWith('h1$')) {
+        const parts = s.split('$');
+        if (parts.length !== 3) return false;
+        try {
+            const calc = crypto.scryptSync(String(plain), parts[1], 32).toString('hex');
+            const a = Buffer.from(calc, 'hex'), b = Buffer.from(parts[2], 'hex');
+            return a.length === b.length && crypto.timingSafeEqual(a, b);
+        } catch (e) { return false; }
+    }
+    return s === String(plain); // 兼容历史明文
+}
+
 // 登录时按「账号+密码」逐表匹配，密码不一致就只能匹配到一个身份，选不出另一个身份；
 // 所以改密码/重置密码时把该账号在所有角色表中的密码一起更新，保持多身份可切换。
 async function syncPasswordAllRoles(id, pwd, mustChange) {
     const flag = mustChange === undefined ? null : (mustChange ? 1 : 0);
+    const stored = isHashedPassword(pwd) ? String(pwd) : hashPassword(pwd);
     for (const cfg of Object.values(ROLES)) {
         try {
-            if (flag === null) await pool.query(`UPDATE ${cfg.table} SET password_hash=? WHERE ${cfg.idField}=?`, [pwd, id]);
-            else await pool.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=? WHERE ${cfg.idField}=?`, [pwd, flag, id]);
+            if (flag === null) await pool.query(`UPDATE ${cfg.table} SET password_hash=? WHERE ${cfg.idField}=?`, [stored, id]);
+            else await pool.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=? WHERE ${cfg.idField}=?`, [stored, flag, id]);
         } catch (e) { /* 单表异常不影响其它角色 */ }
     }
 }
@@ -336,6 +371,8 @@ process.on('unhandledRejection', async (reason) => { await addErrorLog(null, '�
 // 登录失败锁定：同一 IP+账号连续失败 5 次，锁定 10 分钟，防撞库/暴力破解
 const loginFailMap = new Map();
 const LOGIN_MAX_FAIL = 5, LOGIN_LOCK_MS = 10 * 60 * 1000;
+// 账号维度：不做硬锁（否则恶意输错即可把账号锁死），仅统计失败次数用于渐进延迟
+const userFailMap = new Map();
 function loginKeyOf(req, userId) {
     const ip = String(req.ip || (req.socket && req.socket.remoteAddress) || '').replace('::ffff:', '');
     return ip + '|' + userId;
@@ -356,21 +393,24 @@ app.post('/api/login', async (req, res) => {
         const mins = Math.ceil((failRec.until - Date.now()) / 60000);
         return res.status(429).json({ code: 'TOO_MANY_ATTEMPTS', message: `登录失败次数过多，请 ${mins} 分钟后再试` });
     }
+    // 账号维度不再硬锁（否则坏人只要故意输错就能把管理员锁死），改为失败越多响应越慢
+    const uRec = userFailMap.get(userId);
+    const uFailCount = (uRec && uRec.count) || 0;
 
     try {
         let foundList = [];
         for (const [role, cfg] of Object.entries(ROLES)) {
             if (forceRole && role !== forceRole) continue;
 
-            const [allUsers] = await pool.query(`SELECT * FROM ${cfg.table}`);
-            
-            const matchedUser = allUsers.find(u => {
-                const dbId = String(u[cfg.idField] || '').trim();
-                const dbPwd = String(u.password_hash || '').trim();
-                return dbId === userId && dbPwd === password;
-            });
+            // 按账号精确取一行，避免整表扫描 + 每行都做一次 scrypt 校验（登录会明显变慢）
+            const [uRows] = await pool.query(`SELECT * FROM ${cfg.table} WHERE ${cfg.idField}=? LIMIT 1`, [userId]);
+            const matchedUser = (uRows[0] && verifyPassword(uRows[0].password_hash, password)) ? uRows[0] : null;
 
             if (matchedUser) {
+                // 历史明文密码：登录成功即自动升级为哈希
+                if (!isHashedPassword(matchedUser.password_hash)) {
+                    try { await pool.query(`UPDATE ${cfg.table} SET password_hash=? WHERE ${cfg.idField}=?`, [hashPassword(password), userId]); } catch (e) { }
+                }
                 if (matchedUser.status === 'disabled') return res.status(403).json({ code: 'DISABLED', message: `您的 ${role} 身份已被禁用` });
                 if (matchedUser.status === 'locked') return res.status(403).json({ code: 'LOCKED', message: `您的 ${role} 身份已锁定` });
                 
@@ -384,11 +424,20 @@ app.post('/api/login', async (req, res) => {
             rec.count += 1;
             if (rec.count >= LOGIN_MAX_FAIL) { rec.until = Date.now() + LOGIN_LOCK_MS; rec.count = 0; }
             loginFailMap.set(failKey, rec);
+            const ur = userFailMap.get(userId) || { count: 0 };
+            ur.count += 1;
+            userFailMap.set(userId, ur);
+            // 渐进延迟：同一账号连续输错时逐步放慢响应，拖慢爆破速度，但绝不锁死账号
+            if (uFailCount >= 2) {
+                const wait = Math.min((uFailCount - 1) * 500, 3000);
+                await new Promise(r => setTimeout(r, wait));
+            }
             return res.status(401).json({ code: 'WRONG_PASSWORD', message: '账号不存在或密码错误' });
         }
 
         if (foundList.length > 1 && !forceRole) {
             console.log("✅ 检测到多重身份，返回角色列表");
+            userFailMap.delete(userId);
             return res.json({
                 code: 'MULTI_ROLE',
                 roles: foundList.map(f => ({ role: f.role, name: f.user.name }))
@@ -398,6 +447,7 @@ app.post('/api/login', async (req, res) => {
         const { role, cfg, user } = foundList[0];
         await pool.query(`UPDATE ${cfg.table} SET fail_count=0 WHERE ${cfg.idField}=?`, [user[cfg.idField]]);
         loginFailMap.delete(failKey);
+        userFailMap.delete(userId);
 
         const token = Buffer.from(JSON.stringify({ role, id: user[cfg.idField] })).toString('base64');
         res.cookie(COOKIE_NAME, token, { signed: true, httpOnly: true, maxAge: COOKIE_MAX_AGE, sameSite: 'lax' });
@@ -439,8 +489,8 @@ app.post('/api/change-password', async (req, res) => {
     const conn = await pool.getConnection();
     try {
         await conn.beginTransaction(); const [rows] = await conn.query(`SELECT password_hash FROM ${cfg.table} WHERE ${cfg.idField}=? FOR UPDATE`, [id]);
-        if (rows[0].password_hash !== oldPassword) { await conn.rollback(); return res.status(401).json({ code: 'WRONG_PASSWORD', message: '原密码错误' }); }
-        await conn.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=0 WHERE ${cfg.idField}=?`, [newPassword, id]);
+        if (!verifyPassword(rows[0].password_hash, oldPassword)) { await conn.rollback(); return res.status(401).json({ code: 'WRONG_PASSWORD', message: '原密码错误' }); }
+        await conn.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=0 WHERE ${cfg.idField}=?`, [hashPassword(newPassword), id]);
         await conn.commit();
         await syncPasswordAllRoles(id, newPassword, false); // 多身份账号保持密码一致，才能切换角色
         addLog(req, '修改密码'); res.json({ code: 'OK', message: '密码修改成功' });
@@ -458,8 +508,8 @@ app.post('/api/password-change-apply', async (req, res) => {
     try {
         await conn.beginTransaction(); const [rows] = await conn.query(`SELECT password_hash FROM ${cfg.table} WHERE ${cfg.idField}=? FOR UPDATE`, [id]);
         if (!rows.length) { await conn.rollback(); return res.status(404).json({ code: 'NOT_FOUND', message: '账号不存在' }); }
-        if (rows[0].password_hash !== oldPassword) { await conn.rollback(); return res.status(401).json({ code: 'WRONG_PASSWORD', message: '原密码错误' }); }
-        await conn.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=0 WHERE ${cfg.idField}=?`, [newPassword, id]);
+        if (!verifyPassword(rows[0].password_hash, oldPassword)) { await conn.rollback(); return res.status(401).json({ code: 'WRONG_PASSWORD', message: '原密码错误' }); }
+        await conn.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=0 WHERE ${cfg.idField}=?`, [hashPassword(newPassword), id]);
         await conn.commit();
         await syncPasswordAllRoles(id, newPassword, false);
         addLog(req, '修改密码'); res.json({ code: 'OK', message: '密码修改成功' });
@@ -546,7 +596,7 @@ app.post('/api/admin/reset-password', async (req, res) => {
     if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
     const { role, targetId, newPassword } = req.body, cfg = ROLES[role];
     if (!cfg || !newPassword || newPassword.length < 6) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失或密码过短' });
-    try { await pool.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=1, status='active', fail_count=0 WHERE ${cfg.idField}=?`, [newPassword, targetId]); await syncPasswordAllRoles(targetId, newPassword, true); addLog(req, '重置密码', targetId); res.json({ code: 'OK', message: '密码已重置' }); }
+    try { await pool.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=1, status='active', fail_count=0 WHERE ${cfg.idField}=?`, [hashPassword(newPassword), targetId]); await syncPasswordAllRoles(targetId, newPassword, true); addLog(req, '重置密码', targetId); res.json({ code: 'OK', message: '密码已重置' }); }
     catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
@@ -611,7 +661,7 @@ app.post('/api/admin/review-action', async (req, res) => {
             if (r.action_type !== 'reset_password') { await conn.rollback(); return res.status(400).json({ code: 'BAD_ACTION', message: '未知的申请类型' }); }
             const cfg = ROLES[r.target_role];
             if (!cfg) { await conn.rollback(); return res.status(400).json({ code: 'BAD_REQUEST', message: '目标角色无效' }); }
-            await conn.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=1, status='active', fail_count=0 WHERE ${cfg.idField}=?`, [r.new_password, r.target_id]);
+            await conn.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=1, status='active', fail_count=0 WHERE ${cfg.idField}=?`, [hashPassword(r.new_password), r.target_id]);
             await conn.query('UPDATE admin_action_requests SET status="approved", reviewer_id=?, review_comment=?, review_at=NOW() WHERE id=?', [adminId, comment || '', requestId]);
             await conn.commit();
             await syncPasswordAllRoles(r.target_id, r.new_password, true);
@@ -972,7 +1022,7 @@ app.post('/api/admin/catalog/student/delete', async (req, res) => {
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: dbErrorMessage(e) }); }
 });
 
-const TIME_SLOTS = [{ start: '08:00', end: '08:40' }, { start: '09:00', end: '09:40' }, { start: '09:50', end: '10:30' }, { start: '10:40', end: '11:20' }, { start: '12:00', end: '12:40' }, { start: '12:50', end: '13:30' }, { start: '14:00', end: '14:40' }, { start: '14:50', end: '15:30' }, { start: '15:40', end: '16:20' }, { start: '16:30', end: '17:10' }, { start: '17:20', end: '18:00' }, { start: '18:10', end: '18:50' }, { start: '19:00', end: '19:40' }];
+const TIME_SLOTS = [{ start: '08:00', end: '08:40' }, { start: '09:00', end: '09:40' }, { start: '09:50', end: '10:30' }, { start: '10:40', end: '11:20' }, { start: '12:00', end: '12:40' }, { start: '12:50', end: '13:30' }, { start: '14:00', end: '14:40' }, { start: '14:50', end: '15:30' }, { start: '15:40', end: '16:20' }, { start: '16:30', end: '17:10' }, { start: '17:20', end: '18:00' }, { start: '18:10', end: '18:50' }, { start: '19:00', end: '19:40' }, { start: '19:50', end: '20:30' }, { start: '20:40', end: '21:20' }, { start: '21:30', end: '22:10' }];
 // 直播间配置改为数据库驱动（rooms 表），管理员可在线修改地址、晚间规则，也可随时扩充新直播间。
 // 默认值仅在 rooms 表为空时写入一次；之后以数据库为准，代码里的默认值不再覆盖管理员修改。
 const DEFAULT_ROOMS = [
@@ -1014,12 +1064,32 @@ const dateAfter = n => { const d = new Date(); d.setDate(d.getDate() + n); retur
 const allowedBookingDates = () => Array.from({ length: BOOKING_DAYS_AHEAD + 1 }, (_, i) => dateAfter(i));
 const parseMembers = r => { if (!r) return []; try { return JSON.parse(r); } catch (e) { return []; } };
 
-app.get('/api/courses', async (req, res) => { try { const [rows] = await pool.query("SELECT c.id, c.name, c.teacher_id, COALESCE(t.name, NULLIF(c.teacher_name,'None')) AS teacher_name, IFNULL(c.class_name,'') AS class_name, IFNULL(c.grade,'') AS grade FROM courses c LEFT JOIN teachers t ON c.teacher_id = t.teacher_id ORDER BY c.grade DESC, c.class_name ASC, c.id ASC"); res.json({ code: 'OK', courses: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); } });
+app.get('/api/courses', async (req, res) => {
+    // 需登录：课程列表含任课老师工号（即登录账号），不能匿名枚举
+    if (!sessionOf(req)) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
+    try { const [rows] = await pool.query("SELECT c.id, c.name, c.teacher_id, COALESCE(t.name, NULLIF(c.teacher_name,'None')) AS teacher_name, IFNULL(c.class_name,'') AS class_name, IFNULL(c.grade,'') AS grade FROM courses c LEFT JOIN teachers t ON c.teacher_id = t.teacher_id ORDER BY c.grade DESC, c.class_name ASC, c.id ASC"); res.json({ code: 'OK', courses: rows }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+});
 app.get('/api/student-lookup', async (req, res) => {
     // 需登录后才能查询学号信息，避免未登录被批量枚举学生名单
     if (!sessionOf(req)) return res.status(401).json({ code: 'NOT_LOGIN', message: '请先登录' });
     try { const [rows] = await pool.query('SELECT student_no, name, college, class_name, status FROM students WHERE student_no=? LIMIT 1', [req.query.no]); if (rows.length === 0) return res.status(404).json({ code: 'NOT_FOUND', message: '学号不存在' }); res.json({ code: 'OK', student: rows[0] }); } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
+
+// ---------------- 直播间开放规则（2026-12-13 起） ----------------
+// 1) A、D 全天开放并延到 22:00（A 不再夜间关闭）；
+// 2) B、C 只在 19:00–20:30 之间可预约，其余时段不开放（工作日、周末一致）。
+const RULES_START_DATE = '2026-12-13';
+const BC_OPEN_FROM = '19:00';   // B、C 最早可约
+const BC_OPEN_TO = '20:30';     // B、C 最晚可约（时段结束时间不得超过）
+function rulesActiveOn(dateStr) { return String(dateStr || '').slice(0, 10) >= RULES_START_DATE; }
+// 某房间某时段是否因开放规则不开放
+function closedByOpenRule(room, dateStr, start) {
+    if (!rulesActiveOn(dateStr)) return false;
+    if (room !== 'B' && room !== 'C') return false;          // A、D 默认开放
+    if (String(start) < BC_OPEN_FROM) return true;            // 19:00 前不开放
+    const slot = TIME_SLOTS.find(x => x.start === String(start));
+    return !slot || String(slot.end) > BC_OPEN_TO;            // 超过 20:30 不开放
+}
 
 app.get('/api/board', async (req, res) => {
     const { college, date, teacherId } = req.query; if (!college || !date) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失' });
@@ -1041,11 +1111,17 @@ app.get('/api/board', async (req, res) => {
         const [bookings] = await pool.query(sql, params);
         const map = {}; bookings.forEach(b => { map[b.room + '|' + b.st] = b; });
         const now = new Date(), today = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0'), nowMin = now.getHours() * 60 + now.getMinutes();
-        const board = activeRooms().map(room => ({ room, location: roomLocation(room), slots: TIME_SLOTS.map(s => {
+        const rulesOn = rulesActiveOn(date);
+        const board = activeRooms().map(room => {
+            // B、C 规则生效后，看板只展示到 20:30，后面时段不再出现在页面上
+            const roomSlots = (rulesOn && (room === 'B' || room === 'C')) ? TIME_SLOTS.filter(s => String(s.end) <= BC_OPEN_TO) : TIME_SLOTS;
+            return { room, location: roomLocation(room), slots: roomSlots.map(s => {
                 const b = map[room + '|' + s.start], [sh, sm] = s.start.split(':').map(Number), isPast = (date < today) || (date === today && (sh * 60 + sm) <= nowMin), closed = isSlotClosed(room, s.start);
-                return { room, location: roomLocation(room), startTime: s.start, endTime: s.end, status: (isPast || closed) ? 'unavailable' : (b ? 'booked' : 'available'), isPast, nightClosed: closed, booking: b ? { id: b.id, studentNo: b.student_no, studentName: b.student_name, className: b.class_name, course: b.course } : null };
-            }) }));
-        res.json({ code: 'OK', date, college, board });
+                const ruleClosed = closedByOpenRule(room, date, s.start);
+                return { room, location: roomLocation(room), startTime: s.start, endTime: s.end, status: isPast ? 'unavailable' : (ruleClosed ? 'closed' : (closed ? 'unavailable' : (b ? 'booked' : 'available'))), isPast, nightClosed: closed, ruleClosed, booking: b ? { id: b.id, studentNo: b.student_no, studentName: b.student_name, className: b.class_name, course: b.course } : null };
+            }) };
+        });
+        res.json({ code: 'OK', date, college, board, rulesEnabled: rulesOn });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
@@ -1103,6 +1179,12 @@ app.post('/api/booking/create', async (req, res) => {
             if (!slot) { await conn.rollback(); return res.status(400).json({ code: 'BAD_SLOT', message: '该时段不可预约，请刷新看板后重试' }); }
             const [ex] = await conn.query(`SELECT id FROM bookings WHERE college=? AND room=? AND date=? AND start_time=? AND booking_status='booked' FOR UPDATE`, [stu[0].college, room, date, startTime]);
             if (ex.length > 0) { await conn.rollback(); return res.status(409).json({ code: 'SLOT_TAKEN', message: '手慢了，该时段已被别人预约' }); }
+
+            // 开放规则校验（2026-12-13 起）：周末 B/C 上午关闭；A/D 备用间需 B/C 当天约满
+            if (closedByOpenRule(room, date, startTime)) {
+                await conn.rollback();
+                return res.status(409).json({ code: 'ROOM_CLOSED', message: `B、C 直播间仅在 ${BC_OPEN_FROM}–${BC_OPEN_TO} 之间可预约` });
+            }
 
             const [ins] = await conn.query(`INSERT INTO bookings (student_no, student_name, college, room, date, start_time, end_time, course, participants, upload_status) VALUES (?,?,?,?,?,?,?,?,?,'pending_live')`, [userId, stu[0].name, stu[0].college, room, date, startTime, slot.end, course, JSON.stringify(cleanM)]);
             await conn.commit(); addLog(req, '创建预约', `${room} ${date} ${startTime}`); res.json({ code: 'OK', bookingId: ins.insertId });

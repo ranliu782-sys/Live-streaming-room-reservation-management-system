@@ -176,7 +176,7 @@
     <div class="card" id="panel-board" style="display:none">
         <h2>全部直播间看板</h2>
         <div class="bar">
-            <input id="collegeInput" placeholder="学院名称（默认：计算机学院）" style="flex:1;min-width:200px;">
+            <input id="collegeInput" placeholder="学院名称（默认：网络安全学院）" style="flex:1;min-width:200px;">
             <button onclick="loadBoard()">查看</button>
         </div>
         <div class="date-bar" style="display:flex;gap:8px;margin-bottom:12px">
@@ -1070,13 +1070,14 @@
     }
 
     async function loadBoard() {
-        if (!user) return; let college = document.getElementById('collegeInput').value.trim() || '计算机学院';
+        if (!user) return; let college = document.getElementById('collegeInput').value.trim() || '网络安全学院';
         const res = await fetch('/api/board?college=' + encodeURIComponent(college) + '&date=' + boardDate); const data = await res.json(); const wrap = document.getElementById('board'); wrap.innerHTML = '';
+        if (!data.board) { wrap.innerHTML = '<div style="padding:24px;text-align:center;color:#f87171;grid-column:1/-1;">看板加载失败：' + escapeHtml(data.message || data.code || '未知错误') + (res.status === 401 ? '（登录已过期，请重新登录）' : '') + '</div>'; return; }
         data.board.forEach(roomData => {
             const col = document.createElement('div'); col.className = 'room-col'; col.innerHTML = '<h3>' + T('room') + ' ' + roomData.room + '</h3>' + (roomData.location ? '<div class="room-loc" title="' + escapeHtml(roomData.location) + '">📍 ' + escapeHtml(roomData.location) + '</div>' : '');
             roomData.slots.forEach(slot => {
                 const div = document.createElement('div'); let cls, statusText;
-                if (slot.status === 'available') { cls = 'available'; statusText = T('free'); } else if (slot.status === 'booked' && slot.booking) { cls = 'booked'; statusText = T('bookedBy') + ' · ' + slot.booking.studentName; } else { cls = 'unavailable'; statusText = slot.nightClosed ? T('nightClosed') : T('unavailable'); }
+                if (slot.status === 'closed') { cls = 'unavailable'; statusText = '未开放'; } else if (slot.status === 'available') { cls = 'available'; statusText = T('free'); } else if (slot.status === 'booked' && slot.booking) { cls = 'booked'; statusText = T('bookedBy') + ' · ' + slot.booking.studentName; } else { cls = 'unavailable'; statusText = slot.nightClosed ? T('nightClosed') : T('unavailable'); }
                 div.className = 'slot ' + cls; div.innerHTML = '<div class="time">' + slot.startTime + ' - ' + slot.endTime + '</div><div class="status">' + statusText + '</div>'; col.appendChild(div);
             });
             wrap.appendChild(col);
@@ -1108,7 +1109,7 @@
 
             // 正常渲染
             document.getElementById('userInfo').innerText = user.name + ' · ' + user.id;
-            document.getElementById('collegeInput').value = '计算机学院';
+            document.getElementById('collegeInput').value = '网络安全学院';
             document.getElementById('logDate').value = getToday();
             applyI18N();
 

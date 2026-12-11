@@ -176,7 +176,8 @@
             const col = document.createElement('div'); col.className = 'room-col'; col.innerHTML = '<h3>' + T('room') + ' ' + roomData.room + '</h3>' + (roomData.location ? '<div class="room-loc" title="' + escapeHtml(roomData.location) + '">📍 ' + escapeHtml(roomData.location) + '</div>' : '');
             roomData.slots.forEach(slot => {
                 const div = document.createElement('div'); let cls, st;
-                if (slot.status === 'unavailable') { cls = 'unavailable'; st = slot.nightClosed ? T('nightClosed') : T('unavailable'); }
+                if (slot.status === 'closed') { cls = 'unavailable'; st = '未开放'; }
+                else if (slot.status === 'unavailable') { cls = 'unavailable'; st = slot.nightClosed ? T('nightClosed') : T('unavailable'); }
                 else if (slot.status === 'booked' && slot.booking) { cls = 'booked'; st = T('booked') + ' · ' + slot.booking.studentName + (slot.booking.className ? ' (' + slot.booking.className + ')' : ''); }
                 else { cls = 'available'; st = T('available'); }
                 div.className = 'slot ' + cls;
