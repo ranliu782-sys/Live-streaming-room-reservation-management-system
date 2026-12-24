@@ -100,6 +100,27 @@
 
         #loadingOverlay { position: fixed; inset: 0; background: #0f071f; z-index: 999999; display: flex; justify-content: center; align-items: center; font-size: 16px; color: #94a3b8; }
 
+        /* 用户管理 · 改密弹窗 */
+        .pwd-mask { position: fixed; inset: 0; background: rgba(0,0,0,.68); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); z-index: 100000; display: flex; align-items: center; justify-content: center; padding: 16px; }
+        .pwd-box { width: 100%; max-width: 430px; background: #1b1130; border: 1px solid rgba(255,255,255,.18); border-radius: 14px; padding: 20px; color: #e2e8f0; box-shadow: 0 20px 50px rgba(0,0,0,.55); max-height: 92vh; overflow-y: auto; }
+        .pwd-box h3 { font-size: 17px; margin: 0 0 12px; color: #f8fafc; }
+        .pwd-target { font-size: 13px; color: #cbd5e1; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.12); border-radius: 8px; padding: 9px 12px; margin-bottom: 14px; line-height: 1.6; word-break: break-all; }
+        .pwd-target b { color: #fff; }
+        .pwd-box label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
+        .pwd-row { display: flex; gap: 8px; margin-bottom: 12px; }
+        .pwd-row input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid rgba(255,255,255,.22); border-radius: 8px; background: rgba(0,0,0,.35); color: #fff; font-size: 16px; letter-spacing: .5px; }
+        .pwd-row input:focus { outline: none; border-color: #3b82f6; }
+        .pwd-check { display: flex !important; align-items: center; gap: 8px; font-size: 13px; color: #cbd5e1 !important; margin: 2px 0 14px; cursor: pointer; }
+        .pwd-check input { width: 16px; height: 16px; accent-color: #3b82f6; flex: none; }
+        .pwd-box textarea { width: 100%; min-height: 72px; padding: 9px 11px; border: 1px solid rgba(255,255,255,.22); border-radius: 8px; background: rgba(0,0,0,.35); color: #fff; font-size: 13px; resize: vertical; margin-bottom: 10px; font-family: inherit; }
+        .pwd-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+        .pwd-actions button { padding: 8px 18px; font-size: 14px; border-radius: 8px; }
+        .pwd-done { text-align: center; padding: 6px 0 2px; }
+        .pwd-done .ok { font-size: 18px; color: #34d399; font-weight: 700; margin-bottom: 10px; }
+        .pwd-done .who { font-size: 13px; color: #cbd5e1; margin-bottom: 10px; }
+        .pwd-show { width: 100%; text-align: center; font-size: 26px; font-weight: 700; letter-spacing: 2px; color: #fcd34d; background: rgba(245,158,11,.12); border: 1px dashed rgba(245,158,11,.55); border-radius: 10px; padding: 12px; margin: 8px 0 10px; word-break: break-all; }
+        .pwd-note { font-size: 12px; color: #94a3b8; line-height: 1.7; margin-bottom: 12px; }
+
         @media (max-width: 768px) {
             body { padding: 10px; } .topbar { flex-direction: column; align-items: flex-start; gap: 10px; }
             .right-bar { width: 100%; justify-content: space-between; } .board { grid-template-columns: 1fr; }
@@ -160,8 +181,21 @@
 
     <!-- 用户管理 -->
     <div class="card" id="panel-users" style="display:none">
-        <h2>用户管理 · 重置密码</h2>
-        <p style="font-size:13px;color:#94a3b8;margin-bottom:14px">重置后，该用户账号将自动解锁，且下次登录时会被强制要求修改密码。</p>
+        <h2 id="userPanelTitle">用户管理 · 修改密码</h2>
+        <p id="userPanelHint" style="font-size:13px;color:#94a3b8;margin-bottom:12px">可按学号 / 工号 / 姓名搜索账号；点「修改密码」直接设置新密码（默认 123456，可自定义），改完立即生效并自动解锁。</p>
+        <div class="bar">
+            <input id="userSearch" placeholder="🔍 搜索学号 / 工号 / 姓名" style="flex:1;min-width:200px" oninput="renderUsers()" autocomplete="off">
+            <select id="userRoleFilter" onchange="renderUsers()">
+                <option value="">全部身份</option>
+                <option value="student">学生</option>
+                <option value="teacher">教师</option>
+                <option value="director">主任</option>
+                <option value="dean">三级院长</option>
+                <option value="admin">管理员</option>
+            </select>
+            <button type="button" class="sm gray" onclick="clearUserSearch()" style="padding:8px 14px">清空</button>
+        </div>
+        <div id="userSearchCount" style="font-size:12px;color:#94a3b8;margin-bottom:10px"></div>
         <div id="allUsersList" class="table-wrapper"></div>
     </div>
 
@@ -911,28 +945,169 @@
         tbody.innerHTML = data.list.map(l => `<tr><td>${l.created_at}</td><td>${escapeHtml(l.user_name)}</td><td>${l.user_role}</td><td>${escapeHtml(l.action)}</td><td>${escapeHtml(l.detail)}</td><td>${l.ip||'-'}</td></tr>`).join('');
     }
 
+    // ---------- 用户管理：搜索 + 改密 ----------
+    const ROLE_DEFS = [
+        { role: 'student', key: 'students', title: '👨‍🎓 学生' },
+        { role: 'teacher', key: 'teachers', title: '👨‍🏫 教师' },
+        { role: 'director', key: 'directors', title: '📋 主任' },
+        { role: 'dean', key: 'deans', title: '🏛️ 三级院长' },
+        { role: 'admin', key: 'admins', title: '⚙️ 管理员' }
+    ];
+    const ROLE_LABELS = { student: '学生', teacher: '教师', director: '主任', dean: '三级院长', admin: '管理员' };
+    const DEFAULT_RESET_PWD = '123456';
+    let usersData = null, pwdCtx = null;
+
+    function clearUserSearch() {
+        const inp = document.getElementById('userSearch'); if (inp) inp.value = '';
+        const sel = document.getElementById('userRoleFilter'); if (sel) sel.value = '';
+        renderUsers();
+    }
+    function findUser(role, id) {
+        const def = ROLE_DEFS.find(d => d.role === role);
+        const list = (usersData && def && usersData[def.key]) || [];
+        return list.find(u => String(u.id) === String(id)) || null;
+    }
     async function loadAllUsers() {
-        const res = await fetch('/api/admin/all-users'); if(!res.ok) return; const u = (await res.json()).users; const wrap = document.getElementById('allUsersList');
-        const btnText = isSuper ? '重置密码' : '申请重置';
-        const render = (title, list, role) => {
-            if(!list || !list.length) return '';
-            const head = `<h3>${title}</h3><table><thead><tr><th>账号</th><th>姓名</th><th>状态</th><th>操作</th></tr></thead><tbody>`;
+        const wrap = document.getElementById('allUsersList');
+        if (wrap && !usersData) wrap.innerHTML = '<div class="empty">加载中...</div>';
+        try {
+            const res = await fetch('/api/admin/all-users');
+            if (!res.ok) { if (wrap) wrap.innerHTML = '<div class="empty">加载失败，请刷新重试</div>'; return; }
+            usersData = (await res.json()).users || {};
+            renderUsers();
+        } catch (e) { if (wrap) wrap.innerHTML = '<div class="empty">网络异常，请刷新重试</div>'; }
+    }
+    function renderUsers() {
+        const wrap = document.getElementById('allUsersList'); if (!wrap) return;
+        if (!usersData) { wrap.innerHTML = '<div class="empty">加载中...</div>'; return; }
+        const q = (document.getElementById('userSearch')?.value || '').trim().toLowerCase();
+        const rf = document.getElementById('userRoleFilter')?.value || '';
+        const countEl = document.getElementById('userSearchCount');
+        let html = '', hit = 0, all = 0;
+        ROLE_DEFS.forEach(def => {
+            const src = usersData[def.key] || [];
+            all += src.length;
+            if (rf && rf !== def.role) return;
+            const list = src.filter(u => {
+                if (!q) return true;
+                return String(u.id || '').toLowerCase().includes(q)
+                    || String(u.name || '').toLowerCase().includes(q)
+                    || String(u.class_name || '').toLowerCase().includes(q);
+            });
+            if (!list.length) return;
+            hit += list.length;
+            const btnText = isSuper ? '修改密码' : '申请重置';
             const rows = list.map(user => {
                 const locked = user.status === 'locked';
                 const statusText = locked ? '<span style="color:#f87171">已锁定</span>' : (user.status === 'disabled' ? '<span style="color:#9ca3af">已禁用</span>' : '<span style="color:#34d399">正常</span>');
-                let ops = `<button class="sm orange" onclick="resetPwd('${role}','${user.id}')">${btnText}</button>`;
+                let ops = `<button class="sm orange" data-act="pwd" data-role="${def.role}" data-id="${escapeHtml(user.id)}" onclick="onUserAction(this)">${btnText}</button>`;
                 // 仅系统管理员可以锁定/解锁管理员账号（admin 本人不可锁）
-                if (isSuper && role === 'admin' && user.id !== 'admin') {
+                if (isSuper && def.role === 'admin' && user.id !== 'admin') {
                     ops += locked
-                        ? ` <button class="sm green" onclick="setAccountStatus('${role}','${user.id}','active')">解锁</button>`
-                        : ` <button class="sm red" onclick="setAccountStatus('${role}','${user.id}','locked')">锁定</button>`;
+                        ? ` <button class="sm green" data-act="unlock" data-role="${def.role}" data-id="${escapeHtml(user.id)}" onclick="onUserAction(this)">解锁</button>`
+                        : ` <button class="sm red" data-act="lock" data-role="${def.role}" data-id="${escapeHtml(user.id)}" onclick="onUserAction(this)">锁定</button>`;
                 }
-                return `<tr><td>${user.id}</td><td>${escapeHtml(user.name)}</td><td>${statusText}</td><td>${ops}</td></tr>`;
+                return `<tr><td>${escapeHtml(user.id)}</td><td>${escapeHtml(user.name)}</td><td>${escapeHtml(user.class_name || user.college || '-')}</td><td>${statusText}</td><td>${ops}</td></tr>`;
             }).join('');
-            return head + rows + `</tbody></table>`;
-        };
-        wrap.innerHTML = render('👨‍🎓 学生', u.students, 'student') + render('👨‍🏫 教师', u.teachers, 'teacher') + render('📋 主任', u.directors, 'director') + render('🏛️ 三级院长', u.deans, 'dean') + render('⚙️ 管理员', u.admins, 'admin');
+            html += `<h3>${def.title} <span style="font-size:12px;color:#64748b;font-weight:400">（${list.length} 人）</span></h3>
+                <div class="table-wrapper"><table><thead><tr><th>账号</th><th>姓名</th><th>班级 / 学院</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+        });
+        wrap.innerHTML = html || '<div class="empty">没有匹配的账号，换个关键词或身份试试</div>';
+        if (countEl) countEl.innerText = (q || rf) ? `匹配 ${hit} 个账号（全部共 ${all} 个）` : `共 ${all} 个账号，输入学号 / 工号 / 姓名即可搜索`;
     }
+    function onUserAction(btn) {
+        const { act, role, id } = btn.dataset || {};
+        if (act === 'pwd') return openPwdModal(role, id);
+        if (act === 'lock') return setAccountStatus(role, id, 'locked');
+        if (act === 'unlock') return setAccountStatus(role, id, 'active');
+    }
+    function openPwdModal(role, id) {
+        const u = findUser(role, id) || { id, name: '' };
+        pwdCtx = { role, id, name: u.name || '', lastPwd: '' };
+        const roleLabel = ROLE_LABELS[role] || role;
+        const extra = u.class_name ? (' · ' + u.class_name) : (u.college ? (' · ' + u.college) : '');
+        const old = document.getElementById('pwdMask'); if (old) old.remove();
+        const html = `<div class="pwd-mask" id="pwdMask" onclick="if(event.target===this)closePwdModal()"><div class="pwd-box" id="pwdBox">
+            <h3>${isSuper ? '修改密码' : '申请重置密码'}</h3>
+            <div class="pwd-target">👤 <b>${escapeHtml(u.name || '')}</b>（${roleLabel} · ${escapeHtml(id)}）${escapeHtml(extra)}</div>
+            <div id="pwdForm">
+                <label>新密码（至少 6 位，默认 ${DEFAULT_RESET_PWD}）</label>
+                <div class="pwd-row"><input id="pwdNew" type="text" value="${DEFAULT_RESET_PWD}" maxlength="64" autocomplete="off"><button type="button" class="sm gray" onclick="genRandomPwd()">随机</button></div>
+                ${isSuper ? `<label class="pwd-check"><input type="checkbox" id="pwdMustChange"> 下次登录必须修改密码（不勾选＝改完立即生效，本次就能用新密码登录）</label>`
+                          : `<label>申请原因（必填）</label><textarea id="pwdReason" placeholder="例如：学生忘记密码，班长已核实身份"></textarea><div class="pwd-note" style="margin-bottom:8px">提交后需系统管理员 admin 审批通过才生效。</div>`}
+                <div class="pwd-actions"><button type="button" class="sm gray" onclick="closePwdModal()">取消</button><button type="button" class="sm" id="pwdSubmitBtn" onclick="submitPwdModal()">${isSuper ? '确认修改' : '提交申请'}</button></div>
+            </div>
+        </div></div>`;
+        document.body.insertAdjacentHTML('beforeend', html);
+        const inp = document.getElementById('pwdNew');
+        if (inp) { inp.focus(); inp.select(); inp.addEventListener('keydown', e => { if (e.key === 'Enter') submitPwdModal(); }); }
+    }
+    function closePwdModal() { const m = document.getElementById('pwdMask'); if (m) m.remove(); pwdCtx = null; }
+    function genRandomPwd() {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+        const arr = new Uint32Array(8); (window.crypto || window.msCrypto).getRandomValues(arr);
+        let s = ''; for (let i = 0; i < 8; i++) s += chars[arr[i] % chars.length];
+        const inp = document.getElementById('pwdNew'); if (inp) { inp.value = s; inp.focus(); inp.select(); }
+    }
+    async function submitPwdModal() {
+        if (!pwdCtx) return;
+        const newPwd = (document.getElementById('pwdNew')?.value || '').trim();
+        if (!newPwd) return showToast('请输入新密码', true);
+        if (newPwd.length < 6) return showToast('密码至少 6 位', true);
+        const btn = document.getElementById('pwdSubmitBtn');
+        if (btn) { btn.disabled = true; btn.innerText = '提交中...'; }
+        try {
+            if (!isSuper) {
+                const reason = (document.getElementById('pwdReason')?.value || '').trim();
+                if (!reason) { if (btn) { btn.disabled = false; btn.innerText = '提交申请'; } return showToast('请填写申请原因', true); }
+                const res = await fetch('/api/admin/apply-action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actionType: 'reset_password', targetRole: pwdCtx.role, targetId: pwdCtx.id, newPassword: newPwd, reason }) });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.message || '提交失败');
+                closePwdModal(); showToast('申请已提交，等待 admin 审批');
+                if (document.querySelector('.tabs button[data-tab].on')?.dataset.tab === 'apply') loadApplyRequests();
+                return;
+            }
+            const mustChange = !!(document.getElementById('pwdMustChange')?.checked);
+            const res = await fetch('/api/admin/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: pwdCtx.role, targetId: pwdCtx.id, newPassword: newPwd, mustChange }) });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.message || '修改失败');
+            showPwdDone(newPwd, mustChange);
+        } catch (e) {
+            showToast(e.message || '操作失败', true);
+            if (btn) { btn.disabled = false; btn.innerText = isSuper ? '确认修改' : '提交申请'; }
+        }
+    }
+    function showPwdDone(newPwd, mustChange) {
+        if (!pwdCtx) return; pwdCtx.lastPwd = newPwd;
+        const box = document.getElementById('pwdBox'); if (!box) return;
+        const u = findUser(pwdCtx.role, pwdCtx.id) || {};
+        const roleLabel = ROLE_LABELS[pwdCtx.role] || pwdCtx.role;
+        box.innerHTML = `<div class="pwd-done">
+            <div class="ok">✅ 密码已修改</div>
+            <div class="who">${escapeHtml(u.name || pwdCtx.name)}（${roleLabel} · ${escapeHtml(pwdCtx.id)}）</div>
+            <div class="pwd-show">${escapeHtml(newPwd)}</div>
+            <div class="pwd-note">${mustChange ? '该用户下次登录时需修改密码。' : '已立即生效，把新密码告诉对方即可直接登录，不用再改密。'}</div>
+            <div class="pwd-actions"><button type="button" class="sm gray" onclick="copyPwd()">复制密码</button><button type="button" class="sm" onclick="closePwdModal()">完成</button></div>
+        </div>`;
+        showToast('密码修改成功');
+        loadAllUsers();
+    }
+    function copyPwd() {
+        const pwd = pwdCtx && pwdCtx.lastPwd; if (!pwd) return;
+        const ok = () => showToast('已复制密码：' + pwd);
+        if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(pwd).then(ok).catch(() => fallbackCopyPwd(pwd, ok)); }
+        else fallbackCopyPwd(pwd, ok);
+    }
+    function fallbackCopyPwd(pwd, ok) {
+        const ta = document.createElement('textarea'); ta.value = pwd; ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0';
+        document.body.appendChild(ta); ta.select(); let done = false;
+        try { done = document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        if (done) ok(); else alert('复制失败，请手动记下新密码：' + pwd);
+    }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') closePwdModal(); });
+
     // 仅系统管理员：锁定/解锁账号（锁定后无法登录，已登录会话立即失效）
     async function setAccountStatus(role, id, status) {
         const lock = status === 'locked';
@@ -943,29 +1118,6 @@
         const data = await res.json().catch(() => ({}));
         if (!res.ok) return showToast(data.message || '操作失败', true);
         showToast(data.message || '操作成功'); loadAllUsers();
-    }
-    async function resetPwd(role, id) {
-        if (!isSuper) return applyResetPwd(role, id);   // 普通管理员只能提交申请
-        const newPwd = prompt('请输入新密码（至少6位）');
-        if (!newPwd || newPwd.length < 6) return alert('密码太短');
-        const res = await fetch('/api/admin/reset-password', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ role, targetId: id, newPassword: newPwd }) });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) return showToast(data.message || '重置失败', true);
-        showToast('重置成功');
-    }
-
-    // 普通管理员：提交重置密码申请，等 admin 审批后才生效
-    async function applyResetPwd(role, id) {
-        const newPwd = prompt('请输入期望的新密码（至少 6 位）\n提交后需等系统管理员 admin 审批通过才会生效');
-        if (!newPwd) return;
-        if (newPwd.length < 6) return alert('密码太短');
-        const reason = prompt('请填写申请原因（例如：学生忘记密码，班长已核实身份）');
-        if (!reason || !reason.trim()) return alert('请填写申请原因');
-        const res = await fetch('/api/admin/apply-action', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ actionType: 'reset_password', targetRole: role, targetId: id, newPassword: newPwd, reason }) });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) return showToast(data.message || '提交失败', true);
-        showToast('申请已提交，等待 admin 审批');
-        if (document.querySelector('.tabs button[data-tab].on')?.dataset.tab === 'apply') loadApplyRequests();
     }
 
     async function loadApplyRequests() {
@@ -1114,16 +1266,16 @@
             applyI18N();
 
             if (!isSuper) {
-                const uh = document.querySelector('#panel-users h2');
-                if (uh) uh.innerText = '用户管理 · 提交重置密码申请';
-                const up = document.querySelector('#panel-users p');
-                if (up) up.innerText = '您不是系统管理员：点「申请重置」会提交申请，需 admin 审批通过后密码才会被重置（对方下次登录仍需改密）。';
+                const uh = document.getElementById('userPanelTitle');
+                if (uh) uh.innerText = '用户管理 · 申请重置密码';
+                const up = document.getElementById('userPanelHint');
+                if (up) up.innerText = '可按学号 / 工号 / 姓名搜索账号；点「申请重置」填写新密码和原因，提交后由系统管理员 admin 审批，通过后生效。';
                 // 测试模块对二级管理员开放，但每次进入需先提交申请并由 admin 批准
                 const hint = document.getElementById('applyHint');
                 if (hint) hint.innerText = '您的操作不会立即生效：需先提交申请，由系统管理员 admin 审批通过后才执行。';
             } else {
-                const uh = document.querySelector('#panel-users h2');
-                if (uh) uh.innerText = '用户管理 · 重置密码';
+                const uh = document.getElementById('userPanelTitle');
+                if (uh) uh.innerText = '用户管理 · 修改密码';
             }
 
             await loadStatus();

@@ -84,8 +84,9 @@ app.use(express.static(path.join(__dirname, 'public'), {
 }));
 
 const pool = mysql.createPool({
-    host: 'localhost', port: 3306, user: 'root', password: 'liurootA',
-    database: 'live_booking', charset: 'utf8mb4', dateStrings: true,
+    host: process.env.DB_HOST || 'localhost', port: Number(process.env.DB_PORT) || 3306,
+    user: process.env.DB_USER || 'root', password: process.env.DB_PASSWORD || '',
+    database: process.env.DB_NAME || 'live_booking', charset: 'utf8mb4', dateStrings: true,
     waitForConnections: true, connectionLimit: 10, queueLimit: 0
 });
 
@@ -594,10 +595,17 @@ app.get('/api/admin/all-users', async (req, res) => {
 app.post('/api/admin/reset-password', async (req, res) => {
     const adminId = getAdminIdFromReq(req); if (!adminId) return res.status(403).json({ code: 'FORBIDDEN', message: '无权访问' });
     if (!isSuperAdmin(adminId)) return denyNeedSuper(res);
-    const { role, targetId, newPassword } = req.body, cfg = ROLES[role];
-    if (!cfg || !newPassword || newPassword.length < 6) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失或密码过短' });
-    try { await pool.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=1, status='active', fail_count=0 WHERE ${cfg.idField}=?`, [hashPassword(newPassword), targetId]); await syncPasswordAllRoles(targetId, newPassword, true); addLog(req, '重置密码', targetId); res.json({ code: 'OK', message: '密码已重置' }); }
-    catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
+    const { role, targetId, newPassword } = req.body || {}, cfg = ROLES[role];
+    const rawPwd = String(newPassword == null ? '' : newPassword).trim();
+    const mustChange = req.body && (req.body.mustChange === true || req.body.mustChange === 1 || req.body.mustChange === '1' || req.body.mustChange === 'true');
+    if (!cfg || !targetId || rawPwd.length < 6) return res.status(400).json({ code: 'BAD_REQUEST', message: '参数缺失或密码过短（至少 6 位）' });
+    try {
+        const [r] = await pool.query(`UPDATE ${cfg.table} SET password_hash=?, must_change_password=?, status='active', fail_count=0 WHERE ${cfg.idField}=?`, [hashPassword(rawPwd), mustChange ? 1 : 0, targetId]);
+        if (!r.affectedRows) return res.status(404).json({ code: 'NOT_FOUND', message: '账号不存在' });
+        await syncPasswordAllRoles(targetId, rawPwd, mustChange);
+        addLog(req, '重置密码', `${targetId}${mustChange ? '（下次登录需改密）' : '（立即生效）'}`);
+        res.json({ code: 'OK', message: mustChange ? '密码已修改，下次登录需修改密码' : '密码已修改，立即生效', mustChange });
+    } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
 
 // ---------------- 管理员操作申请：非 admin 账号只能申请，由 admin 审批执行 ----------------
