@@ -94,6 +94,7 @@ const pool = mysql.createPool({
 const REQUIRED_COLUMNS = [
     { table: 'group_scores', column: 'student_name', ddl: "ALTER TABLE group_scores ADD COLUMN student_name VARCHAR(64) DEFAULT NULL AFTER student_no" },
     { table: 'bookings', column: 'late_flag', ddl: "ALTER TABLE bookings ADD COLUMN late_flag TINYINT NOT NULL DEFAULT 0" },
+    { table: 'bookings', column: 'reject_reason', ddl: "ALTER TABLE bookings ADD COLUMN reject_reason VARCHAR(500) DEFAULT NULL AFTER confirmed_at" },
     { table: 'score_change_requests', column: 'student_name', ddl: "ALTER TABLE score_change_requests ADD COLUMN student_name VARCHAR(64) DEFAULT NULL AFTER student_no" },
     { table: 'score_change_requests', column: 'new_comment', ddl: "ALTER TABLE score_change_requests ADD COLUMN new_comment VARCHAR(512) DEFAULT NULL AFTER new_score" },
     { table: 'score_change_requests', column: 'apply_teacher_id', ddl: "ALTER TABLE score_change_requests ADD COLUMN apply_teacher_id VARCHAR(64) DEFAULT NULL AFTER reason" },
@@ -341,6 +342,23 @@ app.use('/api/admin', async (req, res, next) => {
             return res.status(403).json({ code: 'ADMIN_LOCKED', message: '该管理员账号已被锁定，请联系系统管理员 admin' });
         }
     } catch (e) { /* 数据库异常时放行，避免整套管理端不可用 */ }
+    next();
+});
+
+// 首次登录/密码被重置后必须改密：未改密前除登录、退出、读取本人信息、改密接口外，其余业务接口一律拦截
+// （管理员切换测试身份时豁免，避免测试账号被卡住）
+app.use(async (req, res, next) => {
+    if (!req.path || req.path.indexOf('/api/') !== 0) return next();
+    if (/^\/api\/(login|logout|me|change-password|password-change-apply|quotes\/.*)$/.test(req.path)) return next();
+    const s = sessionOf(req); if (!s) return next();
+    if (req.signedCookies && req.signedCookies['admin_backup_token']) return next();
+    const cfg = ROLES[s.role]; if (!cfg) return next();
+    try {
+        const [rows] = await pool.query(`SELECT must_change_password FROM ${cfg.table} WHERE ${cfg.idField}=? LIMIT 1`, [s.id]);
+        if (rows.length && Number(rows[0].must_change_password) === 1) {
+            return res.status(403).json({ code: 'MUST_CHANGE_PASSWORD', message: '首次登录或密码已被重置，请先修改密码后再继续使用' });
+        }
+    } catch (e) { /* 查询异常时放行，避免整套系统不可用 */ }
     next();
 });
 
@@ -1221,7 +1239,7 @@ app.post('/api/booking/upload', async (req, res) => {
         const overdueByTime = !isNaN(endAt.getTime()) && (Date.now() - endAt.getTime()) > SUBMIT_GRACE_DAYS * 86400000;
         const wasLate = rows[0].late_flag === 1 || rows[0].upload_status === 'overdue' || overdueByTime;
         // 逾期标记一旦打上就保留，用于要求教师确认后才能恢复预约
-        await pool.query(`UPDATE bookings SET late_flag=?, netdisk_url=?, uploaded_at=NOW(), upload_status='submitted', confirm_status='pending_confirm' WHERE id=?`, [wasLate ? 1 : 0, req.body.netdiskUrl, req.body.bookingId]);
+        await pool.query(`UPDATE bookings SET late_flag=?, netdisk_url=?, uploaded_at=NOW(), upload_status='submitted', confirm_status='pending_confirm', reject_reason=NULL WHERE id=?`, [wasLate ? 1 : 0, req.body.netdiskUrl, req.body.bookingId]);
         await pool.query(`UPDATE submit_reminders SET read_at=IFNULL(read_at,NOW()) WHERE booking_id=?`, [req.body.bookingId]);
         addLog(req, wasLate ? '逾期补交网盘' : '提交网盘', req.body.bookingId);
         res.json({ code: 'OK', message: wasLate ? '已提交，逾期提交需教师确认后才能继续预约' : '提交成功', late: wasLate });
@@ -1234,7 +1252,7 @@ app.get('/api/booking/my', async (req, res) => {
         const sql = `
             SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, DATE_FORMAT(b.end_time,'%H:%i') AS et,
                    b.course, b.participants, b.netdisk_url, b.uploaded_at, b.score, b.booking_status, b.upload_status,
-                   b.review_status, b.confirm_status, b.late_flag, b.is_banned, b.student_no, b.student_name,
+                   b.review_status, b.confirm_status, b.late_flag, b.is_banned, b.student_no, b.student_name, b.reject_reason,
                    (SELECT status FROM pre_submit_requests WHERE booking_id = b.id ORDER BY id DESC LIMIT 1) AS pre_submit_status,
                    (SELECT review_comment FROM pre_submit_requests WHERE booking_id = b.id ORDER BY id DESC LIMIT 1) AS pre_submit_review_comment
             FROM bookings b
@@ -1322,7 +1340,7 @@ app.post('/api/teacher/pre-submit-review', async (req, res) => {
 app.get('/api/teacher/pending-confirm', async (req, res) => {
     const teacherId = teacherIdOrReject(req, res); if (!teacherId) return;
     try {
-        const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.netdisk_url, b.uploaded_at, b.participants, b.upload_status, b.confirm_status, b.late_flag, GREATEST(TIMESTAMPDIFF(DAY, CONCAT(b.date,' ',b.end_time), NOW()), 0) AS overdue_days FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.booking_status='booked' AND ((b.upload_status='submitted' AND b.confirm_status='pending_confirm') OR (b.upload_status='overdue' AND b.confirm_status <> 'confirmed'))`, [teacherId]);
+        const [rows] = await pool.query(`SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, b.student_no, b.student_name, b.course, b.netdisk_url, b.uploaded_at, b.participants, b.upload_status, b.confirm_status, b.late_flag, b.reject_reason, GREATEST(TIMESTAMPDIFF(DAY, CONCAT(b.date,' ',b.end_time), NOW()), 0) AS overdue_days FROM bookings b JOIN courses c ON b.course = c.name WHERE c.teacher_id = ? AND b.booking_status='booked' AND ((b.upload_status='submitted' AND b.confirm_status='pending_confirm') OR (b.upload_status='overdue' AND b.confirm_status <> 'confirmed'))`, [teacherId]);
         rows.forEach(b => b.members = parseMembers(b.participants)); res.json({ code: 'OK', list: rows });
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
@@ -1333,7 +1351,7 @@ app.get('/api/teacher/remind-list', async (req, res) => {
     try {
         const [rows] = await pool.query(
             `SELECT b.id, b.room, b.date, DATE_FORMAT(b.start_time,'%H:%i') AS st, DATE_FORMAT(b.end_time,'%H:%i') AS et,
-                    b.student_no, b.student_name, b.course, b.upload_status, b.confirm_status, b.late_flag, b.netdisk_url,
+                    b.student_no, b.student_name, b.course, b.upload_status, b.confirm_status, b.late_flag, b.netdisk_url, b.reject_reason,
                     GREATEST(TIMESTAMPDIFF(DAY, CONCAT(b.date,' ',b.end_time), NOW()), 0) AS overdue_days,
                     (SELECT COUNT(*) FROM submit_reminders r WHERE r.booking_id = b.id) AS remind_times,
                     (SELECT MAX(r.created_at) FROM submit_reminders r WHERE r.booking_id = b.id) AS last_remind_at
@@ -1380,14 +1398,21 @@ app.post('/api/teacher/confirm', async (req, res) => {
         }
         if (req.body.action === 'confirm') {
             const nextUpload = (!b.netdisk_url && (b.upload_status === 'overdue' || b.upload_status === 'pending_upload' || b.upload_status === 'pending_live')) ? 'submitted' : b.upload_status;
-            await pool.query(`UPDATE bookings SET confirm_status='confirmed', is_banned=0, confirmed_at=NOW(), upload_status=? WHERE id=?`, [nextUpload, b.id]);
+            await pool.query(`UPDATE bookings SET confirm_status='confirmed', is_banned=0, confirmed_at=NOW(), upload_status=?, reject_reason=NULL WHERE id=?`, [nextUpload, b.id]);
             await pool.query(`UPDATE submit_reminders SET read_at=IFNULL(read_at,NOW()) WHERE booking_id=?`, [b.id]);
             addLog(req, '确认网盘链接', b.id);
             res.json({ code: 'OK', message: '已确认，学生的预约限制已解除' });
         } else {
-            await pool.query(`UPDATE bookings SET confirm_status='rejected', upload_status='pending_upload', netdisk_url=NULL, is_banned=0 WHERE id=?`, [b.id]);
-            addLog(req, '驳回网盘链接', b.id);
-            res.json({ code: 'OK', message: '已驳回，学生需重新提交' });
+            // 已通过（已确认）的链接也允许驳回，让学生重新提交；已打分的预约不允许直接驳回，避免分数错乱
+            if (b.review_status === 'completed' || (b.score !== null && b.score !== undefined && String(b.score).trim() !== '')) {
+                return res.status(409).json({ code: 'ALREADY_SCORED', message: '该预约已打分，不能驳回；如需调整请走改分申请' });
+            }
+            if (b.booking_status !== 'booked') return res.status(409).json({ code: 'NOT_BOOKED', message: '该预约已取消，无需驳回' });
+            const wasConfirmed = b.confirm_status === 'confirmed';
+            const rejectReason = String(req.body.reason == null ? '' : req.body.reason).trim().slice(0, 500) || null;
+            await pool.query(`UPDATE bookings SET confirm_status='rejected', upload_status='pending_upload', netdisk_url=NULL, uploaded_at=NULL, confirmed_at=NULL, is_banned=0, reject_reason=? WHERE id=?`, [rejectReason, b.id]);
+            addLog(req, wasConfirmed ? '驳回已确认的网盘链接' : '驳回网盘链接', rejectReason ? b.id + ' · 原因：' + rejectReason : b.id);
+            res.json({ code: 'OK', message: wasConfirmed ? '已驳回（原确认已取消），学生需重新提交网盘链接' : '已驳回，学生需重新提交' });
         }
     } catch (e) { res.status(500).json({ code: 'SERVER_ERROR', message: e.message }); }
 });
